@@ -1,12 +1,12 @@
 {
   "name": "studiplaner",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "StudiPlaner – statische Progressive Web App für Studium und Ausbildung (Ordner app/ wird ausgeliefert).",
   "type": "module",
   "scripts": {
     "start": "node tools/serve.js",
-    "test": "node --test tests/logic.test.js",
+    "test": "node --test tests/logic.test.js tests/features.test.js",
     "icons": "node tools/make-icons.js",
     "pruefen": "node tools/check-public.js",
     "startdaten": "node privat/erzeuge-startdaten.js",

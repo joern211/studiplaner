@@ -62,13 +62,13 @@ Alternativen: Netlify (Ordner `app` auf app.netlify.com/drop ziehen, mit Konto d
 
 ## Sichern
 
-- *Mehr → Vollständiges Backup speichern* erzeugt `studiplaner-backup_<Datum>.json` (auf dem Handy über „Teilen“ → *In Dateien sichern* / Drive). Die App erinnert, wenn das letzte Backup älter als 7 Tage ist.
+- *Mehr → Vollständiges Backup speichern* erzeugt `studiplaner-backup_<Datum>.json` (auf dem Handy über „Teilen“ → *In Dateien sichern* / Drive). Optional mit Passwort (AES-256, das Passwort wird nirgends gespeichert – ohne Passwort keine Wiederherstellung). Die App erinnert, wenn das letzte Backup älter als 7 Tage ist.
 - *Mehr → Backup wiederherstellen* ersetzt den Datenstand (direkt danach per „Rückgängig“ umkehrbar).
 - *Mehr → Kalender exportieren (.ics)*: einmaliger Export von Terminen, Fristen, Anwesenheit und eingeplanten Blöcken (unverplante Blöcke werden ausgelassen).
 
 ## Updates
 
-Daten liegen im `localStorage` des Browsers, App-Dateien im Cache des Service Workers. Für ein Update `VERSION` in `app/sw.js` und `APP_VERSION` in `app/js/app.js` erhöhen und neu hochladen. Die App zeigt dann „Neue Version bereit“. Deine Daten bleiben dabei unberührt.
+Daten liegen im `localStorage` des Browsers, App-Dateien im Cache des Service Workers. Für ein Update `VERSION` in `app/sw.js` und `APP_VERSION` in `app/js/app.js` erhöhen und neu hochladen (bzw. auf `main` pushen – GitHub Actions testet und veröffentlicht automatisch). Neue Dateien in `app/js/` zusätzlich in die Liste `FILES` in `app/sw.js` eintragen. Die App zeigt dann „Neue Version bereit“ (oder *Mehr → Nach Update suchen*). Deine Daten bleiben dabei unberührt.
 
 ## Funktionen (Kurzüberblick)
 
@@ -77,4 +77,15 @@ Daten liegen im `localStorage` des Browsers, App-Dateien im Cache des Service Wo
 - **Aufgaben:** Reiter Studium/Ausbildung/Beide, Sortierung nach Dringlichkeit (Frist, nötige Vorarbeit, Priorität), Filter nach Modul, Kategorie und Status; To-do-Liste unverplanter Blöcke; getrennte Listen für eingereichte Abgaben und abgearbeitete Lernblöcke.
 - **Einplanen:** Hinweis bei Überschneidungen und Blöcken nach der Frist. Das Verschieben eines Blocks ändert die Abgabefrist nie. Abhaken, Status und Löschen lassen sich rückgängig machen.
 - **Anwesenheitsregeln** (z. B. Betrieb in Uni-Lücken): Fenster werden aus dem Stundenplan berechnet, Weg und Pause sind einstellbar.
+- **Status im Kalender:** Fristen zeigen „in Arbeit“, „wartet“, „eingereicht“. Termine: Status direkt in der Detailansicht ändern – für einen einzelnen Tag oder die ganze Serie.
+- **Erinnerungen** (*Mehr → Einstellungen*): x Tage vor Fristen zu einer festen Uhrzeit, zusätzlich Stunden vor Fristen mit Uhrzeit, Minuten vor eingeplanten Blöcken, Tagesüberblick; pro Aufgabe abweichend einstellbar. Anzeige auf „Heute“ und als Systembenachrichtigung (iPhone: nur in der Home-Bildschirm-App ab iOS 16.4). Ohne Server kommen Benachrichtigungen, wenn die App offen ist oder geöffnet wird (Android/Chrome teils auch im Hintergrund). Zuverlässig bei geschlossener App: *Fristen mit Alarmen exportieren (.ics)* und in den Handy-Kalender übernehmen.
+- **Funktionen an/aus** (*Mehr → Einstellungen → Funktionen*): Erinnerungen, Blockempfehlung, Prüfungs-Countdown, Wochenfortschritt, Lern-Timer, Suche, Anwesenheit, Überfällig-Liste, Monatskalender, Backup-Erinnerung, Vibration.
+- **Weitere Helfer:** Suche (Lupe oben), Lern-Timer für einen Block mit Abhaken am Ende, Prüfungs-Countdown, Wochenfortschritt mit Serie aktiver Tage, Lerntage für Vorschläge (z. B. Wochenende frei), „Kopie für nächste Woche“ (Übung 8 → Übung 9, Frist +7 Tage).
 - Midnight-Dunkelmodus und Hell, 24-Stunden-Format, Woche ab Montag, Zeitzone Europe/Berlin.
+
+## Sicherheit
+
+- Alle Daten bleiben im Browser des Geräts; die App lädt nichts von fremden Servern (Content-Security-Policy erlaubt nur eigene Dateien).
+- Import-, Backup- und gespeicherte Daten werden beim Einlesen streng geprüft (nur bekannte Felder, feste Formate für Datum/Uhrzeit/Status, Längen- und Größenlimits) und Texte beim Anzeigen maskiert – präparierte Dateien können keinen Code ausführen.
+- Die App verweigert das Einbetten in fremde Seiten (Clickjacking-Schutz).
+- Der lokale Server liefert nur `app/` aus und verweigert `--lan` zusammen mit `--privat`.
