@@ -1,7 +1,8 @@
 // Einmaliger ICS-Export (RFC 5545) für Termine, Fristen und eingeplante Blöcke.
 // Unverplante Blöcke werden ausgelassen.
 import { addDays, toMin, fromMin, berlinToUTC, dateRange } from './dates.js';
-import { events, tasks, presences, presenceOn, AREAS } from './model.js';
+import { events, tasks, presences, presenceOn, AREAS, feature, isTaskActive } from './model.js';
+import { alarmOffsets } from './reminders.js';
 
 const VTIMEZONE = [
   'BEGIN:VTIMEZONE', 'TZID:Europe/Berlin',
@@ -10,7 +11,10 @@ const VTIMEZONE = [
   'END:VTIMEZONE',
 ];
 
-const esc = (s) => String(s || '').replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/[,;]/g, (m) => '\\' + m);
+const esc = (s) => String(s || '').replace(/\\/g, '\\\\').replace(/\r\n?|\n/g, '\\n').replace(/[,;]/g, (m) => '\\' + m);
+const trigger = (m) => (m < 0 ? `TRIGGER:-PT${-m}M` : `TRIGGER:PT${m}M`);
+const alarm = (m, text) => ['BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${esc(text)}`, trigger(m), 'END:VALARM'];
+export const ICS_DEFAULTS = { events: true, deadlines: true, blocks: true, presence: true, alarms: true };
 const d8 = (date) => date.replace(/-/g, '');
 const dt = (date, time) => `${d8(date)}T${time.replace(':', '')}00`;
 function utcStamp(ms) {
@@ -34,14 +38,15 @@ function timing(date, start, end, endDate) {
   return [`DTSTART;TZID=Europe/Berlin:${dt(date, start)}`, `DTEND;TZID=Europe/Berlin:${dt(endDate || date, e)}`];
 }
 
-export function buildICS(state, nowMs = Date.now()) {
+export function buildICS(state, nowMs = Date.now(), options = {}) {
+  const o = { ...ICS_DEFAULTS, ...options };
   const stamp = `DTSTAMP:${utcStamp(nowMs)}`;
   const L = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//StudiPlaner//DE', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH', 'X-WR-TIMEZONE:Europe/Berlin', ...VTIMEZONE];
   const cat = (i, kind) => `CATEGORIES:${esc([AREAS[i.area], kind, i.category].filter(Boolean).join(','))}`.replace(/\\,/g, ',');
   let count = 0;
   const desc = (...parts) => `DESCRIPTION:${esc(parts.filter(Boolean).join('\n'))}`;
 
-  for (const ev of events(state)) {
+  for (const ev of o.events ? events(state) : []) {
     if (!ev.date) continue;
     const status = ev.eventStatus === 'fest' ? 'CONFIRMED' : 'TENTATIVE';
     L.push('BEGIN:VEVENT', `UID:${ev.id}@studiplaner`, stamp, `SUMMARY:${esc(ev.title)}`, ...timing(ev.date, ev.start, ev.end, ev.recur ? null : ev.endDate),
@@ -68,7 +73,7 @@ export function buildICS(state, nowMs = Date.now()) {
     }
   }
 
-  for (const rule of presences(state)) {
+  for (const rule of o.presence && feature(state, 'presence') ? presences(state) : []) {
     for (const date of dateRange(rule.from, rule.until)) {
       const p = presenceOn(rule, date, state, state.settings);
       if (!p) continue;
@@ -81,18 +86,22 @@ export function buildICS(state, nowMs = Date.now()) {
     }
   }
 
+  const remindersOn = o.alarms && feature(state, 'reminders');
   for (const t of tasks(state)) {
-    if (t.due && t.due.date) {
+    const active = isTaskActive(t);
+    if (o.deadlines && t.due && t.due.date) {
+      const alarms = remindersOn && active ? alarmOffsets(t, state.settings).flatMap((m) => alarm(m, 'Frist: ' + t.title)) : [];
       L.push('BEGIN:VEVENT', `UID:${t.id}-frist@studiplaner`, stamp, `SUMMARY:${esc('Frist: ' + t.title)}`,
         ...timing(t.due.date, t.due.time, null), `STATUS:${t.due.tentative ? 'TENTATIVE' : 'CONFIRMED'}`, 'TRANSP:TRANSPARENT',
-        cat(t, 'Frist'), desc(t.module, t.due.note, t.notes), 'END:VEVENT');
+        cat(t, 'Frist'), desc(t.module, t.due.note, t.notes, active ? '' : 'erledigt/eingereicht'), ...alarms, 'END:VEVENT');
       count++;
     }
-    for (const b of t.blocks) {
+    for (const b of o.blocks ? t.blocks : []) {
       if (!b.date) continue; // unverplante Blöcke auslassen
       const end = b.time ? fromMin(toMin(b.time) + (b.minutes || 60)) : null;
+      const alarms = remindersOn && active && !b.done && b.time && state.settings.remindBlocks > 0 ? alarm(-state.settings.remindBlocks, 'Lernblock: ' + (b.title || t.title)) : [];
       L.push('BEGIN:VEVENT', `UID:${t.id}-${b.id}@studiplaner`, stamp, `SUMMARY:${esc('Block: ' + (b.title || t.title))}`,
-        ...timing(b.date, b.time, end), cat(t, 'Lernblock'), desc(t.title, b.notes, b.done ? 'abgearbeitet' : ''), 'END:VEVENT');
+        ...timing(b.date, b.time, end), cat(t, 'Lernblock'), desc(t.title, b.notes, b.done ? 'abgearbeitet' : ''), ...alarms, 'END:VEVENT');
       count++;
     }
   }

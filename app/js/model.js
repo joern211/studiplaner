@@ -22,7 +22,40 @@ export const DEFAULT_SETTINGS = {
   studyEnd: '21:30',    // spätestes Ende für Lernblöcke
   buffer: 10,           // Puffer um Termine bei der Blocksuche
   blockMinutes: 60,
+  studyDays: [1, 2, 3, 4, 5, 6, 7], // Tage, an denen Lernblöcke vorgeschlagen werden (1 = Mo)
+  // Erinnerungen
+  remindDays: [7, 3, 1, 0], // Tage vor einer Frist (0 = am Fristtag)
+  remindTime: '08:00',      // Uhrzeit dieser Erinnerungen
+  remindHours: 2,           // zusätzlich x Stunden vor Fristen mit Uhrzeit (0 = aus)
+  remindBlocks: 0,          // Minuten vor einem eingeplanten Block (0 = aus)
+  dailyTime: null,          // Tagesüberblick um HH:MM (null = aus)
+  notify: false,            // Systembenachrichtigungen gewünscht
+  hideContent: false,       // Benachrichtigungen ohne Titel (Sperrbildschirm)
+  features: {},             // Schalter, siehe FEATURES (fehlend = Standardwert)
 };
+
+/** Abschaltbare Funktionen (Mehr → Einstellungen). */
+export const FEATURES = [
+  { key: 'reminders', label: 'Erinnerungen an Fristen', desc: 'Hinweise vor Fristen und Blöcken – in der App und als Benachrichtigung.', def: true },
+  { key: 'recommendation', label: 'Blockempfehlung', desc: 'Schlägt auf „Heute“ den nächsten Lernblock mit freier Lücke vor.', def: true },
+  { key: 'countdown', label: 'Prüfungs-Countdown', desc: 'Tage bis zu Klausuren, Tests, Vorträgen und Prüfungen.', def: true },
+  { key: 'stats', label: 'Wochenfortschritt', desc: 'Erledigte Blöcke, Lernzeit und Serie der aktiven Tage.', def: true },
+  { key: 'focus', label: 'Lern-Timer', desc: 'Timer für einen Block starten; danach direkt abhaken.', def: true },
+  { key: 'search', label: 'Suche', desc: 'Lupe oben: Aufgaben, Termine und Blöcke durchsuchen.', def: true },
+  { key: 'presence', label: 'Anwesenheit (z. B. E-Technik)', desc: 'Anwesenheitsfenster anzeigen und bei der Blocksuche berücksichtigen.', def: true },
+  { key: 'overdue', label: 'Überfällig-Liste', desc: 'Überfällige Aufgaben und verpasste Blöcke auf „Heute“.', def: true },
+  { key: 'monthOnToday', label: 'Monatskalender auf „Heute“', desc: 'Kompakter Monatsüberblick unten auf „Heute“.', def: true },
+  { key: 'backupReminder', label: 'Backup-Erinnerung', desc: 'Hinweis, wenn das letzte Backup älter als 7 Tage ist.', def: true },
+  { key: 'vibrate', label: 'Vibration beim Abhaken', desc: 'Kurzes Feedback (nur Android).', def: true },
+];
+/** Ist eine Funktion eingeschaltet? */
+export function feature(state, key) {
+  const f = state && state.settings && state.settings.features;
+  if (f && typeof f[key] === 'boolean') return f[key];
+  const d = FEATURES.find((x) => x.key === key);
+  return d ? d.def : true;
+}
+export const EXAM_CATEGORIES = ['Klausur', 'Test', 'Vortrag', 'Abschlussprüfung', 'Prüfung'];
 
 export function uid(prefix = 'x') {
   const r = (globalThis.crypto && crypto.randomUUID) ? crypto.randomUUID().slice(0, 8) : Math.random().toString(36).slice(2, 10);
@@ -126,7 +159,7 @@ export function dayEntries(state, date) {
       start: o.start, end: o.end, status: o.eventStatus, cancelled: o.cancelled, series: !!ev.recur, location: o.location,
       dayIndex: o.dayIndex, dayCount: o.dayCount, unclear: ev.unclear, exception: o.exception, blocksDay: ev.blocksDay });
   }
-  for (const rule of presences(state)) {
+  for (const rule of feature(state, 'presence') ? presences(state) : []) {
     const p = presenceOn(rule, date, state, state.settings);
     if (!p) continue;
     for (const w of p.windows) out.push({ kind: 'praesenz', id: rule.id, date, title: rule.title, area: rule.area, module: rule.module,
@@ -137,7 +170,7 @@ export function dayEntries(state, date) {
   for (const t of tasks(state)) {
     if (t.due && t.due.date === date) out.push({ kind: 'frist', id: t.id, date, title: t.title, area: t.area, module: t.module,
       category: t.category, start: t.due.time || null, end: null, status: t.due.tentative ? 'vorlaeufig' : 'fest',
-      done: t.status === 'erledigt' || !!t.submitted, taskStatus: t.status, timeOpen: !t.due.time });
+      done: t.status === 'erledigt' || !!t.submitted, taskStatus: t.status, submitted: !!t.submitted, timeOpen: !t.due.time });
     for (const b of t.blocks) if (b.date === date) out.push({ kind: 'block', id: t.id, blockId: b.id, date, title: b.title || t.title,
       taskTitle: t.title, area: t.area, module: t.module, category: t.category, start: b.time || null,
       end: b.time ? fromMin(toMin(b.time) + (b.minutes || 60)) : null, minutes: b.minutes, done: b.done });

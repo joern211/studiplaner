@@ -5,17 +5,29 @@ import {
 } from './dates.js';
 import * as M from './model.js';
 import { recommendations, sortByUrgency } from './plan.js';
-import { inspectFile, previewImport, applyImport, makeBackup, restoreBackup, defaultState } from './importer.js';
-import { buildICS } from './ics.js';
+import { inspectFile, prepareImport, previewImport, applyImport, makeBackup, restoreBackup, defaultState } from './importer.js';
+import { buildICS, ICS_DEFAULTS } from './ics.js';
 import { load, save, requestPersistence, onExternalChange } from './store.js';
+import { LIMITS, isId } from './sanitize.js';
+import { dueReminders, upcomingReminders, allReminders, pruneReminderMeta, keyToUTC, REMIND_DAY_CHOICES, remindDaysFor } from './reminders.js';
+import { examCountdown, weekStats, search, nextTitle } from './insights.js';
+import { notifySupport, requestNotify, showReminders, testNotification, syncSchedule, registerBackgroundCheck } from './notify.js';
+import { encryptJSON, decryptJSON, cryptoAvailable } from './crypto.js';
 
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.1.0';
+
+// Schutz vor Clickjacking: Die App läuft nie eingebettet in fremden Seiten.
+if (window.top !== window.self) {
+  document.body.textContent = 'StudiPlaner kann aus Sicherheitsgründen nicht eingebettet werden.';
+  throw new Error('eingebettet');
+}
 
 // ---------- Zustand ----------
 let state = load();
 const undoStack = [];
 const ui = {
   tab: 'heute',
+  moreTab: 'allgemein',
   cal: { mode: 'month', cursor: null, selected: null },
   tasks: { area: 'alle', view: 'aufgaben', sort: 'dringlichkeit', module: '', category: '', status: 'aktiv' },
   recIndex: 0,
@@ -23,7 +35,9 @@ const ui = {
   updateReg: null,
   persisted: null,
   pendingImport: null,
+  icsOptions: { ...ICS_DEFAULTS },
 };
+const on = (key) => M.feature(state, key);
 const now = () => nowBerlin();
 
 // ---------- Hilfen ----------
@@ -45,6 +59,10 @@ const options = (list, sel) => list.map((o) => {
   return `<option value="${h(v)}" ${String(v) === String(sel) ? 'selected' : ''}>${h(l)}</option>`;
 }).join('');
 
+function fmtRemindDays(days) {
+  if (!days || !days.length) return 'keine';
+  return [...days].sort((a, b) => b - a).map((d) => (d === 0 ? 'am Tag' : d === 1 ? '1 Tag' : `${d} Tage`)).join(', ');
+}
 function dueText(t, today) {
   if (!t.due) return 'ohne Frist';
   if (!t.due.date) return t.due.note ? `Termin offen · ${t.due.note}` : 'Termin offen';
@@ -60,20 +78,30 @@ function commit(label, fn, { undo = true, toastMsg } = {}) {
   const before = structuredClone(state);
   const r = fn(state);
   if (undo) { undoStack.push({ label, state: before }); if (undoStack.length > 40) undoStack.shift(); }
-  save(state);
+  persist();
   if (ui.persisted === null) requestPersistence().then((p) => { ui.persisted = p; });
+  if (ui.sheet) ui.sheet.dirty = false;
   render();
   if (label || toastMsg) toast(toastMsg || label, undo);
   return r;
+}
+/** Speichern und den Erinnerungsplan für den Service Worker aktualisieren. */
+function persist() {
+  if (!save(state)) toast('Speichern im Browser fehlgeschlagen – bitte Backup erstellen.', false);
+  scheduleReminderSync();
 }
 function undo() {
   const u = undoStack.pop();
   if (!u) return;
   state = u.state;
-  save(state);
+  persist();
   render();
   toast(`Rückgängig gemacht: ${u.label}`, false);
 }
+const vibrate = () => {
+  if (!on('vibrate') || !navigator.vibrate || (navigator.userActivation && !navigator.userActivation.hasBeenActive)) return;
+  try { navigator.vibrate(15); } catch { /* nicht unterstützt */ }
+};
 let toastTimer;
 function toast(msg, withUndo) {
   const el = $('#toast');
@@ -101,18 +129,20 @@ function render() {
   $('#view-title').textContent = TITLES[ui.tab];
   $('#btn-undo').hidden = !undoStack.length;
   $('#btn-undo').setAttribute('aria-label', undoStack.length ? `Rückgängig: ${undoStack[undoStack.length - 1].label}` : 'Rückgängig');
+  $('#btn-search').hidden = !on('search');
   document.querySelectorAll('.nav button').forEach((b) => b.setAttribute('aria-current', b.dataset.tab === ui.tab ? 'page' : 'false'));
   const views = { heute: viewToday, kalender: viewCalendar, aufgaben: viewTasks, mehr: viewMore };
-  $('#main').innerHTML = (ui.updateReg ? updateBanner() : '') + views[ui.tab](today);
+  $('#main').innerHTML = (ui.updateReg ? updateBanner() : '') + timerBanner() + views[ui.tab](today);
   $('#fab').hidden = ui.tab === 'mehr';
-  if (ui.sheet && ui.sheet.live) paintSheet();
+  // Offene Formulare nicht überschreiben, solange dort getippt wurde.
+  if (ui.sheet && ui.sheet.live && !ui.sheet.dirty) paintSheet();
 }
 const updateBanner = () => `<div class="banner">${ic('download')}<span>Neue Version bereit. Deine Daten bleiben erhalten.</span><button class="btn small" data-act="apply-update">Aktualisieren</button></div>`;
 
 // ---------- Einträge ----------
 function entryRow(e) {
   const cls = ['entry', `k-${e.kind}`, `a-${e.area}`, e.status && e.status !== 'fest' ? `st-${e.status}` : '', e.cancelled ? 'cancelled' : '', e.done ? 'done' : ''].join(' ');
-  const time = e.start ? `<span class="e-time">${e.start}${e.end ? `<small>${e.end}</small>` : ''}</span>` : '';
+  const time = e.start ? `<span class="e-time">${h(e.start)}${e.end ? `<small>${h(e.end)}</small>` : ''}</span>` : '';
   const meta = [`${ic(KIND[e.kind].icon)}${KIND[e.kind].label}`, M.AREAS[e.area]];
   if (e.module) meta.push(h(e.module));
   if (e.kind === 'block') meta.push(M.blockLabel(e.minutes));
@@ -122,11 +152,16 @@ function entryRow(e) {
   else if (e.status === 'offen') meta.push('<b>offen / ungeklärt</b>');
   if (e.dayCount > 1) meta.push(`Tag ${e.dayIndex + 1} von ${e.dayCount}`);
   if (e.kind === 'frist' && e.timeOpen) meta.push('Uhrzeit offen');
-  if (e.kind === 'frist' && e.done) meta.push('erledigt');
+  if (e.kind === 'frist') {
+    if (e.submitted) meta.push('<span class="st-ok">eingereicht</span>');
+    else if (e.taskStatus === 'erledigt') meta.push('<span class="st-ok">erledigt</span>');
+    else if (e.taskStatus === 'in_arbeit') meta.push('<span class="st-work">in Arbeit</span>');
+    else if (e.taskStatus === 'wartet') meta.push('<span class="st-wait">wartet auf Rückmeldung</span>');
+  }
   if (e.unclear) meta.push('<b>prüfen</b>');
   const title = (e.kind === 'frist' ? 'Frist: ' : '') + e.title;
   const sub = e.kind === 'block' && e.taskTitle && e.taskTitle !== e.title ? `<span class="e-note">${h(e.taskTitle)}</span>` : (e.note ? `<span class="e-note">${h(e.note)}</span>` : '');
-  const main = `<button class="entry-main" data-act="open-entry" data-kind="${e.kind}" data-id="${h(e.id)}" data-date="${e.date}"${e.blockId ? ` data-block="${h(e.blockId)}"` : ''}>${time}<span class="e-body"><span class="e-title">${h(title)}</span><span class="e-meta">${meta.join(' · ')}</span>${sub}</span></button>`;
+  const main = `<button class="entry-main" data-act="open-entry" data-kind="${e.kind}" data-id="${h(e.id)}" data-date="${h(e.date)}"${e.blockId ? ` data-block="${h(e.blockId)}"` : ''}>${time}<span class="e-body"><span class="e-title">${h(title)}</span><span class="e-meta">${meta.join(' · ')}</span>${sub}</span></button>`;
   const check = e.kind === 'block'
     ? `<button class="check ${e.done ? 'on' : ''}" data-act="toggle-block" data-id="${h(e.id)}" data-block="${h(e.blockId)}" aria-pressed="${e.done}" aria-label="${e.done ? 'Block wieder öffnen' : 'Block abhaken'}">${ic('check')}</button>` : '';
   return `<div class="${cls}">${main}${check}</div>`;
@@ -175,6 +210,7 @@ function viewToday(today) {
   const n = now();
   let s = `<p class="hero">${fmtLong(today, true)}</p>`;
   if (!state.items.length) s += welcomeCard();
+  if (on('reminders')) s += remindersCard(n);
   const nd = M.nextDeadline(state, n);
   if (nd) {
     const total = nd.blocks.length, done = nd.blocks.filter((b) => b.done).length;
@@ -185,16 +221,48 @@ function viewToday(today) {
       ${total ? `<span class="progress"><span style="width:${(100 * done) / total}%"></span></span><span class="t-prog">${done} von ${total} Blöcken erledigt</span>` : ''}
     </button>`, { icon: 'flag', cls: 'c-deadline' });
   }
-  s += recCard(today);
+  if (on('countdown')) s += countdownCard(today);
+  if (on('recommendation')) s += recCard(today);
   s += card('Heute', agendaHTML(today, 'Heute stehen keine Termine an.'), { icon: 'clock', action: `<button class="btn small ghost" data-act="add" data-date="${today}">${ic('plus')}Neu</button>` });
-  const overT = M.tasks(state).filter((t) => M.isOverdue(t, n));
-  const overB = M.overdueBlocks(state, n);
+  const overT = on('overdue') ? M.tasks(state).filter((t) => M.isOverdue(t, n)) : [];
+  const overB = on('overdue') ? M.overdueBlocks(state, n) : [];
   if (overT.length || overB.length) {
     s += card('Überfällig', `<div class="list">${overT.map((t) => taskCard(t, today)).join('')}${overB.map(({ task, block }) => todoRow(task, block, today, true)).join('')}</div>`, { icon: 'warn', cls: 'c-over' });
   }
-  if (state.items.length) s += backupReminder(today);
-  s += card(fmtMonthYear(today), monthGrid(today, today, true) + legend(), { icon: 'cal', action: `<button class="btn small ghost" data-act="tab" data-tab="kalender">Kalender</button>` });
+  if (on('stats') && state.items.length) s += statsCard(today);
+  if (state.items.length && on('backupReminder')) s += backupReminder(today);
+  if (on('monthOnToday')) s += card(fmtMonthYear(today), monthGrid(today, today, true) + legend(), { icon: 'cal', action: `<button class="btn small ghost" data-act="tab" data-tab="kalender">Kalender</button>` });
   return s;
+}
+function remindersCard(n) {
+  const list = dueReminders(state, n);
+  if (!list.length) return '';
+  const rows = list.slice(0, 6).map((r) => `<div class="entry k-${r.kind === 'block' ? 'block' : 'frist'} a-${r.area || 'studium'} rem">
+      <button class="entry-main" ${r.taskId ? `data-act="open-task" data-id="${h(r.taskId)}"${r.blockId ? ` data-block="${h(r.blockId)}"` : ''}` : `data-act="goto-day" data-date="${h(r.date)}"`}>
+        <span class="e-body"><span class="e-title">${h(r.title)}</span><span class="e-meta">${ic(r.kind === 'block' ? 'book' : r.kind === 'tag' ? 'sun' : 'flag')}${h(r.body)}</span></span></button>
+      <button class="check dismiss" data-act="reminder-dismiss" data-key="${h(r.key)}" aria-label="Erinnerung ausblenden">${ic('x')}</button></div>`).join('');
+  return card('Erinnerungen', `<div class="list">${rows}</div>`, { icon: 'bell', cls: 'c-remind',
+    action: list.length > 1 ? `<button class="btn small ghost" data-act="reminder-dismiss-all">Alle ausblenden</button>` : '' });
+}
+function countdownCard(today) {
+  const list = examCountdown(state, today);
+  if (!list.length) return '';
+  const rows = list.map((x) => `<button class="cd-row a-${x.area}" data-act="${x.kind === 'task' ? 'open-task' : 'open-entry'}" data-kind="termin" data-id="${h(x.id)}" data-date="${h(x.date)}">
+      <span class="cd-num"><b>${x.running ? 'läuft' : x.days}</b><small>${x.running ? '' : x.days === 1 ? 'Tag' : 'Tage'}</small></span>
+      <span class="cd-body"><span class="e-title">${h(x.title)}</span><small>${fmtShort(x.date)}${x.time ? ' · ' + h(x.time) : ''}${x.tentative ? ' · vorläufig' : ''}</small></span></button>`).join('');
+  return card('Prüfungs-Countdown', `<div class="cd-list">${rows}</div>`, { icon: 'trophy' });
+}
+function statsCard(today) {
+  const st = weekStats(state, today);
+  const max = Math.max(60, ...st.days.map((d) => d.minutes));
+  const bars = st.days.map((d, i) => `<span class="bar ${i === st.todayIndex ? 'today' : ''}" title="${WD_SHORT[i]}: ${M.blockLabel(d.minutes) || '0 min'}"><i style="height:${Math.round((100 * d.minutes) / max)}%"></i><small>${WD_SHORT[i]}</small></span>`).join('');
+  const hours = (m) => (m ? M.blockLabel(m) : '0 h');
+  return card('Diese Woche', `<div class="stats">
+      <div class="stat"><b>${st.count}</b><small>Blöcke erledigt</small></div>
+      <div class="stat"><b>${hours(st.minutes)}</b><small>Lernzeit</small></div>
+      <div class="stat"><b>${st.streak}</b><small>${st.streak === 1 ? 'Tag' : 'Tage'} in Folge</small></div>
+    </div><div class="bars" aria-hidden="true">${bars}</div>
+    <p class="hint">${ic('info')}${st.planned ? `Noch ${st.planned} ${st.planned === 1 ? 'Block' : 'Blöcke'} (${hours(st.plannedMin)}) für diese Woche eingeplant.` : 'Für den Rest der Woche ist kein Block eingeplant.'}${st.area.ausbildung && st.area.studium ? ` Studium ${hours(st.area.studium)}, Ausbildung ${hours(st.area.ausbildung)}.` : ''}</p>`, { icon: 'chart' });
 }
 function welcomeCard() {
   return card('Willkommen', `<p>Noch keine Daten. Importiere deine private Startdatei (JSON) oder lege Einträge mit <b>+</b> selbst an.</p>
@@ -223,6 +291,7 @@ function recCard(today) {
     <div class="btn-row">
       ${slot ? `<button class="btn primary" data-act="rec-plan" data-id="${h(r.task.id)}" data-block="${h(r.block.id)}" data-date="${slot.date}" data-time="${slot.start}">${ic('cal')}Einplanen ${slot.date === today ? '' : fmtShort(slot.date) + ' '}${slot.start}</button>` : ''}
       <button class="btn" data-act="schedule-block" data-id="${h(r.task.id)}" data-block="${h(r.block.id)}" data-date="${slot ? slot.date : today}" data-time="${slot ? slot.start : ''}">Andere Zeit</button>
+      ${on('focus') ? `<button class="btn" data-act="timer-start" data-id="${h(r.task.id)}" data-block="${h(r.block.id)}">${ic('play')}Jetzt starten</button>` : ''}
       ${recs.length > 1 ? `<button class="btn ghost icon" data-act="rec-next" aria-label="Nächster Vorschlag">${ic('next')}</button>` : ''}
     </div></div>`;
   return card(`Empfehlung: ${r.minutes}-Minuten-Block`, body, { icon: 'spark', cls: 'c-rec', action: recs.length > 1 ? `<span class="count">${(ui.recIndex % recs.length) + 1}/${recs.length}</span>` : '' });
@@ -279,7 +348,7 @@ function taskCard(t, today) {
   </div>`;
 }
 function todoRow(t, b, today, overdue = false) {
-  const when = b.date ? `${fmtShort(b.date)}${b.time ? ' ' + b.time : ''}` : 'unverplant';
+  const when = b.date ? `${fmtShort(b.date)}${b.time ? ' ' + h(b.time) : ''}` : 'unverplant';
   return `<div class="entry k-block a-${t.area} ${b.done ? 'done' : ''}">
     <button class="entry-main" data-act="open-task" data-id="${h(t.id)}" data-block="${h(b.id)}"><span class="e-body"><span class="e-title">${h(b.title || t.title)}</span>
       <span class="e-meta">${ic('book')}${M.blockLabel(b.minutes)} · ${M.AREAS[t.area]} · ${h(t.module)}${overdue ? ` · <b>war ${when}</b>` : ''}${b.plan ? ` · Plan: ${h(b.plan)}` : ''}${b.notBefore && b.notBefore > today ? ` · ab ${fmtShort(b.notBefore)}` : ''}</span>
@@ -344,7 +413,10 @@ function viewTasks(today) {
 
 // ---------- Mehr ----------
 function viewMore(today) {
-  const st = state.settings;
+  const tabs = `<div class="seg" role="tablist" aria-label="Bereich"><button role="tab" aria-selected="${ui.moreTab === 'allgemein'}" data-act="more-tab" data-val="allgemein">Allgemein</button><button role="tab" aria-selected="${ui.moreTab === 'einstellungen'}" data-act="more-tab" data-val="einstellungen">${ic('gear')}Einstellungen</button></div>`;
+  return tabs + (ui.moreTab === 'einstellungen' ? viewSettings(today) : viewGeneral(today));
+}
+function viewGeneral() {
   const nT = M.tasks(state).length, nE = M.events(state).length;
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
   const ios = /iPhone|iPad|iPod/.test(navigator.userAgent);
@@ -356,23 +428,74 @@ function viewMore(today) {
     <button class="btn wide primary" data-act="backup">${ic('save')}Vollständiges Backup speichern</button>
     <button class="btn wide" data-act="restore">${ic('restore')}Backup wiederherstellen</button>
     <button class="btn wide" data-act="ics">${ic('cal')}Kalender exportieren (.ics)</button>
-    </div><p class="hint">${ic('info')}Der ICS-Export enthält Termine, Fristen, Anwesenheit und eingeplante Blöcke – unverplante Blöcke werden ausgelassen. Einmaliger Export, keine Synchronisation.</p>`, { icon: 'save' });
-  s += card('Einstellungen', `<div class="field"><span class="lbl">Darstellung</span><div class="seg" role="radiogroup">
-      ${[['auto', 'Automatisch'], ['dark', 'Midnight'], ['light', 'Hell']].map(([v, l]) => `<button role="radio" aria-checked="${st.theme === v}" data-act="theme" data-val="${v}">${l}</button>`).join('')}</div></div>
-    <div class="filter-grid">
-      <label>Weg Uni ↔ Betrieb (min)<input type="number" inputmode="numeric" min="0" max="180" step="5" value="${st.weg}" data-change="setting" data-key="weg"></label>
-      <label>Pause nach Uni (min)<input type="number" inputmode="numeric" min="0" max="180" step="5" value="${st.pause}" data-change="setting" data-key="pause"></label>
-      <label>Lernzeit ab<input type="time" value="${st.studyStart}" data-change="setting" data-key="studyStart"></label>
-      <label>Lernzeit bis<input type="time" value="${st.studyEnd}" data-change="setting" data-key="studyEnd"></label>
-      <label>Puffer um Termine (min)<input type="number" inputmode="numeric" min="0" max="120" step="5" value="${st.buffer}" data-change="setting" data-key="buffer"></label>
-      <label>Standard-Blocklänge (min)<input type="number" inputmode="numeric" min="10" max="240" step="5" value="${st.blockMinutes}" data-change="setting" data-key="blockMinutes"></label>
-    </div><p class="hint">${ic('info')}Weg und Pause bestimmen die Anwesenheitsfenster (z. B. E-Technik) in den Uni-Lücken. Lernzeit und Puffer steuern die Blockempfehlung.</p>`, { icon: 'gear' });
+    </div><p class="hint">${ic('lock')}Backups können mit Passwort verschlüsselt werden – empfehlenswert, wenn die Datei über iCloud, Drive oder Mail wandert. Der Kalender-Export ist einmalig (keine Synchronisation) und kann Erinnerungen als Kalender-Alarme enthalten.</p>`, { icon: 'save' });
   s += card('App installieren', `${standalone ? '<p>Läuft als installierte App. Nach dem ersten Laden funktioniert Lesen und Bearbeiten auch offline.</p>' : ''}
     <ol class="steps"><li><b>iPhone (Safari):</b> Teilen-Symbol → „Zum Home-Bildschirm“ → Hinzufügen.</li><li><b>Android (Chrome):</b> Menü ⋮ → „App installieren“ bzw. „Zum Startbildschirm hinzufügen“.</li><li>App vom Startbildschirm öffnen und dort die Startdatei importieren.</li></ol>`, { icon: 'phone' });
   s += card('Über', `<p>StudiPlaner ${APP_VERSION} · Zeitzone Europe/Berlin · 24-Stunden-Format · Woche beginnt Montag.</p>
     <div class="stack"><button class="btn wide ghost" data-act="check-update">${ic('restore')}Nach Update suchen</button>
     <button class="btn wide danger" data-act="reset-all">${ic('trash')}Alle Daten auf diesem Gerät löschen</button></div>`, { icon: 'info' });
   return s;
+}
+
+function viewSettings() {
+  const st = state.settings;
+  const sw = (key, label, desc, checked, kind = 'feature') => `<label class="switch-row"><span><b>${label}</b>${desc ? `<small>${desc}</small>` : ''}</span>
+    <input type="checkbox" role="switch" data-change="${kind}" data-key="${key}" ${checked ? 'checked' : ''}></label>`;
+  let s = card('Funktionen', `<p class="hint">${ic('info')}Schalte ab, was du nicht brauchst. Deine Daten bleiben dabei erhalten.</p>
+    <div class="switches">${M.FEATURES.map((f) => sw(f.key, f.label, f.desc, on(f.key))).join('')}</div>`, { icon: 'toggle' });
+  if (on('reminders')) s += remindSettingsCard();
+  s += card('Darstellung', `<div class="seg" role="radiogroup">
+      ${[['auto', 'Automatisch'], ['dark', 'Midnight'], ['light', 'Hell']].map(([v, l]) => `<button role="radio" aria-checked="${st.theme === v}" data-act="theme" data-val="${v}">${l}</button>`).join('')}</div>`, { icon: 'sun' });
+  const studyDays = st.studyDays && st.studyDays.length ? st.studyDays : [1, 2, 3, 4, 5, 6, 7];
+  s += card('Planung', `<div class="filter-grid">
+      <label>Lernzeit ab<input type="time" value="${h(st.studyStart)}" data-change="setting" data-key="studyStart"></label>
+      <label>Lernzeit bis<input type="time" value="${h(st.studyEnd)}" data-change="setting" data-key="studyEnd"></label>
+      <label>Puffer um Termine (min)<input type="number" inputmode="numeric" min="0" max="120" step="5" value="${st.buffer}" data-change="setting" data-key="buffer"></label>
+      <label>Standard-Blocklänge (min)<input type="number" inputmode="numeric" min="10" max="240" step="5" value="${st.blockMinutes}" data-change="setting" data-key="blockMinutes"></label>
+    </div>
+    <div class="field"><span class="lbl">Lerntage für Vorschläge</span><div class="chips-select">${WD_SHORT.map((w, i) => `<button class="pick" aria-pressed="${studyDays.includes(i + 1)}" data-act="study-day" data-val="${i + 1}">${w}</button>`).join('')}</div></div>
+    <p class="hint">${ic('info')}Lernzeit, Puffer und Lerntage steuern die Blockempfehlung und die Suche nach freien Lücken.</p>`, { icon: 'cal' });
+  if (on('presence')) {
+    s += card('Anwesenheit (z. B. E-Technik)', `<div class="filter-grid">
+      <label>Weg Uni ↔ Betrieb (min)<input type="number" inputmode="numeric" min="0" max="180" step="5" value="${st.weg}" data-change="setting" data-key="weg"></label>
+      <label>Pause nach Uni (min)<input type="number" inputmode="numeric" min="0" max="180" step="5" value="${st.pause}" data-change="setting" data-key="pause"></label>
+      </div><p class="hint">${ic('info')}Weg und Pause bestimmen die Anwesenheitsfenster in den Uni-Lücken.</p>`, { icon: 'tool' });
+  }
+  return s;
+}
+function remindSettingsCard() {
+  const st = state.settings;
+  const sup = notifySupport();
+  let status;
+  if (sup === 'granted') {
+    status = st.notify
+      ? `<p class="hint ok">${ic('check')}Benachrichtigungen sind aktiv.</p><div class="btn-row"><button class="btn small" data-act="notify-test">${ic('bell')}Test senden</button><button class="btn small ghost" data-act="notify-off">Ausschalten</button></div>`
+      : `<div class="btn-row"><button class="btn primary" data-act="notify-enable">${ic('bell')}Benachrichtigungen einschalten</button></div>`;
+  } else if (sup === 'default') {
+    status = `<div class="btn-row"><button class="btn primary" data-act="notify-enable">${ic('bell')}Benachrichtigungen erlauben</button></div>`;
+  } else if (sup === 'denied') {
+    status = `<p class="hint warn">${ic('warn')}Benachrichtigungen sind für diese App blockiert. Erlaube sie in den Systemeinstellungen (iPhone: Einstellungen → Mitteilungen → StudiPlaner; Android: App-Info → Benachrichtigungen).</p>`;
+  } else if (sup === 'ios-browser') {
+    status = `<p class="hint warn">${ic('info')}Auf dem iPhone gibt es Benachrichtigungen nur in der <b>zum Home-Bildschirm hinzugefügten App</b> (ab iOS 16.4). Öffne die App über das Symbol und schalte sie dort ein.</p>`;
+  } else {
+    status = `<p class="hint">${ic('info')}Dieser Browser unterstützt keine Benachrichtigungen. Erinnerungen erscheinen in der App auf „Heute“.</p>`;
+  }
+  const days = st.remindDays || [];
+  const next = upcomingReminders(state, now(), 4);
+  const dailyOpts = [['', 'Aus'], ...['06:00', '06:30', '07:00', '07:30', '08:00', '08:30', '09:00', '10:00', '12:00', '18:00', '20:00'].map((t) => [t, t + ' Uhr'])];
+  return card('Erinnerungen', `<div class="field"><span class="lbl">Systembenachrichtigungen</span>${status}</div>
+    <div class="field"><span class="lbl">Vor Fristen erinnern</span><div class="chips-select">${REMIND_DAY_CHOICES.map((d) => `<button class="pick" aria-pressed="${days.includes(d)}" data-act="remind-day" data-val="${d}">${d === 0 ? 'am Tag' : d === 1 ? '1 Tag' : d + ' Tage'}</button>`).join('')}</div></div>
+    <div class="filter-grid">
+      <label>Uhrzeit dafür<input type="time" value="${h(st.remindTime)}" data-change="setting" data-key="remindTime"></label>
+      <label>Fristen mit Uhrzeit<select data-change="setting" data-key="remindHours">${options([[0, 'keine Extra-Erinnerung'], [1, '1 h vorher'], [2, '2 h vorher'], [3, '3 h vorher'], [6, '6 h vorher'], [12, '12 h vorher'], [24, '24 h vorher']], st.remindHours)}</select></label>
+      <label>Eingeplante Blöcke<select data-change="setting" data-key="remindBlocks">${options([[0, 'keine Erinnerung'], [5, '5 min vorher'], [10, '10 min vorher'], [15, '15 min vorher'], [30, '30 min vorher'], [60, '1 h vorher']], st.remindBlocks)}</select></label>
+      <label>Tagesüberblick<select data-change="setting" data-key="dailyTime">${options(dailyOpts, st.dailyTime || '')}</select></label>
+    </div>
+    <label class="switch-row"><span><b>Inhalt auf dem Sperrbildschirm verbergen</b><small>Benachrichtigungen zeigen dann nur „Erinnerung an eine Frist“ ohne Titel.</small></span><input type="checkbox" role="switch" data-change="setting-bool" data-key="hideContent" ${st.hideContent ? 'checked' : ''}></label>
+    <div class="group-label">Nächste Erinnerungen</div>
+    ${next.length ? `<ul class="next-rem">${next.map((r) => `<li><b>${fmtShort(r.at.slice(0, 10))} ${h(r.at.slice(11))}</b><span>${h(r.title)}</span></li>`).join('')}</ul>` : '<p class="empty">Keine anstehenden Erinnerungen.</p>'}
+    <p class="hint">${ic('info')}Einzelne Aufgaben kannst du beim Bearbeiten abweichend einstellen. Die App hat keinen Server: Benachrichtigungen kommen, wenn die App offen ist oder geöffnet wird, unter Android teils auch im Hintergrund. <b>Zuverlässig auch bei geschlossener App:</b> Fristen mit Alarmen in den Handy-Kalender exportieren.</p>
+    <button class="btn wide" data-act="ics" data-preset="fristen">${ic('cal')}Fristen mit Alarmen exportieren (.ics)</button>`, { icon: 'bell' });
 }
 
 // ---------- Bottom-Sheet ----------
@@ -413,13 +536,22 @@ function sheetTask(id, focusBlock) {
         <button class="entry-main" data-act="edit-block" data-id="${h(t.id)}" data-block="${h(b.id)}"><span class="e-body"><span class="e-title">${h(b.title || 'Block')}</span>
           <span class="e-meta">${M.blockLabel(b.minutes)} · ${b.done ? 'erledigt' + (b.doneAt ? ' ' + fmtDate(b.doneAt.slice(0, 10)) : '') : when}${b.repeat ? ' · wiederholbar' : ''}${b.plan ? ' · Plan: ' + h(b.plan) : ''}${b.notBefore ? ' · ab ' + fmtShort(b.notBefore) : ''}</span>
           ${b.notes ? `<span class="e-note">${h(b.notes)}</span>` : ''}</span></button>
-        ${b.done ? '' : `<button class="btn small plan" data-act="schedule-block" data-id="${h(t.id)}" data-block="${h(b.id)}">${b.date ? 'Verschieben' : 'Einplanen'}</button>`}
+        ${b.done ? '' : `${on('focus') ? `<button class="btn small icon ghost plan" data-act="timer-start" data-id="${h(t.id)}" data-block="${h(b.id)}" aria-label="Lern-Timer für diesen Block starten">${ic('play')}</button>` : ''}<button class="btn small plan" data-act="schedule-block" data-id="${h(t.id)}" data-block="${h(b.id)}">${b.date ? 'Verschieben' : 'Einplanen'}</button>`}
       </div>`;
     }).join('');
     const canSubmit = t.submittable || /abgabe|review/i.test(t.category);
+    let remindLine = '';
+    if (on('reminders') && t.due && t.due.date && M.isTaskActive(t)) {
+      const nowKey = `${now().date} ${fromMin(now().min)}`;
+      const nextR = allReminders(state, now()).find((r) => r.taskId === t.id && r.kind === 'frist' && r.at > nowKey);
+      const days = remindDaysFor(t, state.settings);
+      const custom = Array.isArray(t.remindDays);
+      remindLine = `<p class="hint">${ic('bell')}<span>${custom && !days.length ? 'Keine Erinnerung für diese Aufgabe.' : nextR ? `Nächste Erinnerung: <b>${fmtShort(nextR.at.slice(0, 10))} ${h(nextR.at.slice(11))}</b>` : 'Keine weitere Erinnerung geplant.'}${custom && days.length ? ' (eigene Einstellung)' : ''}</span></p>`;
+    }
     const body = `<div class="t-chips">${chipArea(t.area)}${chip(t.category)}${chip(t.module)}</div>
       <p class="due-line ${M.isOverdue(t, now()) ? 'bad' : ''}">${ic('flag')}<span><b>Frist:</b> ${h(dueText(t, today))}${t.due && t.due.note && t.due.date ? `<br><small>${h(t.due.note)}</small>` : ''}</span></p>
       ${t.unclear ? `<p class="hint warn">${ic('warn')}${h(t.unclear)}</p>` : ''}
+      ${remindLine}
       <div class="field"><span class="lbl">Status</span><div class="seg wrap" role="radiogroup">${Object.entries(M.STATUS).map(([k, l]) => `<button role="radio" aria-checked="${t.status === k}" data-act="task-status" data-id="${h(t.id)}" data-val="${k}">${l}</button>`).join('')}</div></div>
       <div class="field"><span class="lbl">Priorität</span><div class="seg" role="radiogroup">${Object.entries(M.PRIORITY).map(([k, l]) => `<button role="radio" aria-checked="${t.priority === Number(k)}" data-act="task-prio" data-id="${h(t.id)}" data-val="${k}">${l}</button>`).join('')}</div></div>
       ${canSubmit ? `<div class="field"><button class="btn wide ${t.submitted ? 'ok' : ''}" data-act="task-submit" data-id="${h(t.id)}" aria-pressed="${!!t.submitted}">${ic('send')}${t.submitted ? `Eingereicht${t.submitted.date ? ' am ' + fmtDate(t.submitted.date) : ''} – zurücknehmen` : 'Als tatsächlich eingereicht markieren'}</button></div>` : ''}
@@ -427,7 +559,8 @@ function sheetTask(id, focusBlock) {
       ${t.notBefore ? `<p class="hint">${ic('info')}Frühestens ab ${fmtShort(t.notBefore)} bearbeitbar.</p>` : ''}
       <div class="group-label">Teilaufgaben / Lernblöcke</div>
       <div class="list">${blocks || '<p class="empty">Noch keine Teilaufgaben.</p>'}</div>
-      <button class="btn wide ghost" data-act="add-block" data-id="${h(t.id)}">${ic('plus')}Teilaufgabe / Block hinzufügen</button>`;
+      <button class="btn wide ghost" data-act="add-block" data-id="${h(t.id)}">${ic('plus')}Teilaufgabe / Block hinzufügen</button>
+      ${t.due && t.due.date ? `<button class="btn wide ghost" data-act="task-copy" data-id="${h(t.id)}">${ic('copy')}Kopie für nächste Woche anlegen (${h(nextTitle(t.title))})</button>` : ''}`;
     return { title: h(t.title), body, footer: `<button class="btn danger icon" data-act="delete-task" data-id="${h(t.id)}" aria-label="Aufgabe löschen">${ic('trash')}</button><button class="btn grow" data-act="edit-task" data-id="${h(t.id)}">${ic('edit')}Bearbeiten</button>` };
   }, true);
 }
@@ -461,6 +594,10 @@ function sheetTaskForm(id, preset = {}) {
         ${id ? '' : `<label>Anzahl Blöcke<input type="number" name="nBlocks" min="0" max="20" value="1" inputmode="numeric"></label>
         <label>Dauer je Block (min)<input type="number" name="blockMin" min="5" max="240" step="5" value="${state.settings.blockMinutes}" inputmode="numeric"></label>`}
       </div>
+      ${on('reminders') ? `<div class="filter-grid">
+        <label>Erinnerung<select name="remindMode">${options([['default', `Standard (${fmtRemindDays(state.settings.remindDays)})`], ['off', 'Keine Erinnerung'], ['custom', 'Eigene Tage …']], !Array.isArray(t.remindDays) ? 'default' : t.remindDays.length ? 'custom' : 'off')}</select></label>
+        <label>Eigene Tage vorher<input name="remindDays" inputmode="numeric" placeholder="z. B. 5, 2, 0" value="${Array.isArray(t.remindDays) ? h(t.remindDays.join(', ')) : ''}"></label>
+      </div>` : ''}
       <label class="field">Notizen<textarea name="notes" rows="3">${h(t.notes)}</textarea></label>
       <datalist id="dl-modules">${mods.map((m) => `<option value="${h(m)}">`).join('')}</datalist>
     </form>`,
@@ -548,6 +685,12 @@ function sheetEvent(id, date) {
     const o = M.occurrenceOn(ev, date) || M.occurrenceOn(ev, ev.date) || { title: ev.title, start: ev.start, end: ev.end, eventStatus: ev.eventStatus };
     const range = ev.endDate && ev.endDate > ev.date && !ev.recur ? `${fmtLong(ev.date, true)} – ${fmtLong(ev.endDate, true)}` : fmtLong(date, true);
     const ex = ev.recur && (ev.recur.exceptions || {})[date];
+    const seg = (act, cur, extra = '') => `<div class="seg" role="radiogroup">${Object.entries(M.EVENT_STATUS).map(([k, l]) => `<button role="radio" aria-checked="${cur === k}" data-act="${act}" data-id="${h(id)}" data-date="${h(date)}" data-val="${k}"${extra}>${l}</button>`).join('')}</div>`;
+    const statusBlock = ev.recur
+      ? `<div class="field"><span class="lbl">Status an diesem Tag (${fmtShort(date)})</span>${seg('ev-status-day', o.eventStatus)}
+         ${ex && ex.eventStatus && ex.eventStatus !== ev.eventStatus ? `<small>Abweichend von der Serie (${h(M.EVENT_STATUS[ev.eventStatus])}).</small>` : ''}</div>
+         <div class="field"><span class="lbl">Status der ganzen Serie</span>${seg('ev-status-series', ev.eventStatus)}</div>`
+      : `<div class="field"><span class="lbl">Status</span>${seg('ev-status-series', ev.eventStatus)}</div>`;
     const body = `<div class="t-chips">${chipArea(ev.area)}<span class="chip kind k-termin">${ic('clock')}Termin</span>${chip(ev.category)}${chip(o.module || ev.module)}${evStatusChip(o.eventStatus)}</div>
       <p class="due-line">${ic('cal')}<span>${range}<br><b>${o.start ? `${o.start}–${o.end || ''}` : 'ganztägig / ohne genaue Uhrzeit'}</b></span></p>
       ${o.cancelled ? `<p class="hint warn">${ic('warn')}Dieser Termin entfällt${ex && ex.note ? ': ' + h(ex.note) : '.'}</p>` : ''}
@@ -556,19 +699,21 @@ function sheetEvent(id, date) {
       ${ev.location || o.location ? `<p class="hint">${ic('pin')}${h(o.location || ev.location)}</p>` : ''}
       ${ev.unclear ? `<p class="hint warn">${ic('warn')}${h(ev.unclear)}</p>` : ''}
       ${ev.notes ? `<div class="notes">${h(ev.notes).replace(/\n/g, '<br>')}</div>` : ''}
+      ${o.cancelled ? '' : statusBlock}
       ${ev.recur ? `<div class="stack">
         <button class="btn wide" data-act="exception" data-id="${h(id)}" data-date="${date}">${ic('edit')}Nur diesen Termin ändern</button>
         <button class="btn wide" data-act="toggle-cancel" data-id="${h(id)}" data-date="${date}">${o.cancelled ? 'Termin findet doch statt' : 'Nur diesen Termin: entfällt'}</button>
         ${ex ? `<button class="btn wide ghost" data-act="exception-remove" data-id="${h(id)}" data-date="${date}">Ausnahme entfernen</button>` : ''}</div>` : ''}`;
-    return { title: h(o.title), body, footer: `<button class="btn danger icon" data-act="delete-event" data-id="${h(id)}" aria-label="${ev.recur ? 'Ganze Serie löschen' : 'Termin löschen'}">${ic('trash')}</button><button class="btn grow" data-act="edit-event" data-id="${h(id)}">${ic('edit')}${ev.recur ? 'Serie bearbeiten' : 'Bearbeiten'}</button>` };
+    return { title: h(o.title), body, footer: `<button class="btn danger icon" data-act="delete-event" data-id="${h(id)}" aria-label="${ev.recur ? 'Ganze Serie löschen' : 'Termin löschen'}">${ic('trash')}</button><button class="btn grow" data-act="edit-event" data-id="${h(id)}" data-date="${h(date)}">${ic('edit')}${ev.recur ? 'Serie bearbeiten' : 'Bearbeiten'}</button>` };
   }, true);
 }
 function sheetEventForm(id, preset = {}) {
   const ev = id ? M.findItem(state, id) : M.newEvent({ date: preset.date || now().date, start: '10:00', end: '11:00' });
   const cats = [...new Set([...M.EVENT_EXTRA_CATEGORIES, ...M.CATEGORIES[ev.area]])];
+  const dayStatus = ev.recur ? Object.entries(ev.recur.exceptions || {}).filter(([, x]) => x.eventStatus).length : 0;
   openSheet(() => ({
     title: id ? (ev.recur ? 'Serie bearbeiten' : 'Termin bearbeiten') : 'Neuer Termin',
-    body: `<form id="f-event" data-form="event" data-id="${id ? h(id) : ''}">
+    body: `<form id="f-event" data-form="event" data-id="${id ? h(id) : ''}" data-return="${h(preset.returnDate || '')}">
       <div class="field"><span class="lbl">Bereich</span><div class="seg" role="radiogroup">
         ${Object.entries(M.AREAS).map(([k, l]) => `<label class="seg-radio"><input type="radio" name="area" value="${k}" ${ev.area === k ? 'checked' : ''} data-change="area-cats-ev">${l}</label>`).join('')}</div></div>
       <label class="field">Titel<input name="title" required value="${h(ev.title)}" autocomplete="off"></label>
@@ -585,6 +730,7 @@ function sheetEventForm(id, preset = {}) {
         <label>Ort<input name="location" value="${h(ev.location)}"></label>
       </div>
       <p class="hint">${ic('info')}Ohne Beginn erscheint der Termin in der Gruppe „Ohne genaue Uhrzeit“.</p>
+      ${dayStatus ? `<label class="ck"><input type="checkbox" name="statusAll" checked> Geänderten Status auch für ${dayStatus} einzeln angepasste${dayStatus === 1 ? 'n Tag' : ' Tage'} übernehmen</label>` : ''}
       <label class="ck"><input type="checkbox" name="blocksDay" ${ev.blocksDay ? 'checked' : ''}> Tag freihalten (keine Blockempfehlung)</label>
       <label class="field">Notizen<textarea name="notes" rows="3">${h(ev.notes)}</textarea></label>
       <datalist id="dl-modules">${M.moduleList(state).map((m) => `<option value="${h(m)}">`).join('')}</datalist>
@@ -626,11 +772,11 @@ function sheetPresence(id, date) {
         <br>Zeitraum: ${fmtDate(r.from)} – ${fmtDate(r.until)}${r.eventStatus !== 'fest' ? ' (vorläufig)' : ''}.
         <br>Abzug: Weg ${state.settings.weg} min vor/nach der Uni, Pause ${state.settings.pause} min nach Uni-Ende, Fenster ab ${state.settings.minWindow} min.
         ${r.notes ? '<br>' + h(r.notes).replace(/\n/g, '<br>') : ''}</div>
+      <div class="field"><span class="lbl">Status</span><div class="seg" role="radiogroup">${Object.entries(M.EVENT_STATUS).map(([k, l]) => `<button role="radio" aria-checked="${r.eventStatus === k}" data-act="presence-status" data-id="${h(id)}" data-val="${k}">${l}</button>`).join('')}</div></div>
       <form id="f-pres" data-form="presence" data-id="${h(id)}"><div class="filter-grid">
         <label>Weg (min)<input type="number" name="weg" min="0" max="180" step="5" value="${state.settings.weg}" inputmode="numeric"></label>
         <label>Pause (min)<input type="number" name="pause" min="0" max="180" step="5" value="${state.settings.pause}" inputmode="numeric"></label>
-        <label>Letzter Tag<input type="date" name="until" value="${r.until}"></label>
-        <label>Status<select name="eventStatus">${options(Object.entries(M.EVENT_STATUS), r.eventStatus)}</select></label>
+        <label>Letzter Tag<input type="date" name="until" value="${h(r.until)}"></label>
       </div></form>`;
     return { title: h(r.title), body, footer: `<button class="btn ghost" data-act="sheet-close">Schließen</button><button class="btn primary grow" type="submit" form="f-pres">${ic('check')}Übernehmen</button>` };
   }, true);
@@ -658,7 +804,7 @@ function sheetImportPreview(file) {
   const sec = (title, list, cls = '', open = false) => (list.length ? `<details class="imp ${cls}" ${open ? 'open' : ''}><summary>${title} <span class="count">${list.length}</span></summary><ul class="imp-list">${list.map(label).join('')}</ul></details>` : '');
   openSheet(() => ({
     title: 'Import-Vorschau',
-    body: `<p><b>${h(file.title || file.source)}</b>${file.created ? `<br><small>erstellt ${fmtDate(file.created.slice(0, 10))}</small>` : ''}</p>
+    body: `<p><b>${h(file.title || file.source)}</b>${file.created && isDate(file.created.slice(0, 10)) ? `<br><small>erstellt ${fmtDate(file.created.slice(0, 10))}</small>` : ''}</p>
       <div class="imp-sum"><span><b>${p.add.length}</b> neu</span><span><b>${p.update.length}</b> aktualisiert</span><span><b>${p.same.length}</b> unverändert</span><span><b>${p.keep.length}</b> eigene Änderung behalten</span></div>
       <p class="hint">${ic('info')}Bereits vorhandene Einträge werden erkannt – keine Duplikate. Erledigt-Status, abgehakte Blöcke, Einplanungen und eigene Änderungen bleiben erhalten.</p>
       ${p.unclear.length ? `<details class="imp warn" open><summary>${ic('warn')}Unklar – bitte prüfen <span class="count">${p.unclear.length}</span></summary><ul class="imp-list">${p.unclear.map((it) => `<li class="a-${it.area}"><span>${h(it.title)}</span><small>${h(it.unclear)}</small></li>`).join('')}</ul></details>` : ''}
@@ -679,6 +825,114 @@ function sheetPaste() {
   }));
 }
 
+// Suche
+function sheetSearch() {
+  openSheet(() => ({
+    title: 'Suchen',
+    body: `<form id="f-search" data-form="search" data-live="search" role="search"><input type="search" name="q" id="search-q" placeholder="Titel, Modul, Notiz …" autocomplete="off" enterkeyhint="search" aria-label="Suchbegriff"></form><div id="search-results" aria-live="polite"><p class="hint">${ic('info')}Durchsucht Aufgaben, Teilaufgaben, Termine und Anwesenheit – ab 2 Zeichen.</p></div>`,
+  }));
+  setTimeout(() => $('#search-q') && $('#search-q').focus(), 250);
+}
+function updateSearch() {
+  const q = $('#search-q');
+  const box = $('#search-results');
+  if (!q || !box) return;
+  const today = now().date;
+  const res = search(state, q.value, today);
+  if (q.value.trim().length < 2) { box.innerHTML = ''; return; }
+  const kindLabel = { task: ['Aufgabe', 'flag'], block: ['Teilaufgabe', 'book'], event: ['Termin', 'clock'], presence: ['Anwesenheit', 'tool'] };
+  box.innerHTML = res.length ? `<div class="list">${res.map((r) => {
+    const act = r.kind === 'task' || r.kind === 'block' ? `data-act="open-task" data-id="${h(r.id)}"${r.blockId ? ` data-block="${h(r.blockId)}"` : ''}`
+      : `data-act="open-entry" data-kind="${r.kind === 'event' ? 'termin' : 'praesenz'}" data-id="${h(r.id)}" data-date="${h(r.date)}"`;
+    const sub = r.sub.map((x) => (isDate(x) ? fmtShort(x) : h(x))).join(' · ');
+    return `<button class="row-btn a-${r.area} ${r.done ? 'is-done' : ''}" ${act}><span>${ic(kindLabel[r.kind][1])}${h(r.title)}</span><small>${kindLabel[r.kind][0]}${sub ? ' · ' + sub : ''}${r.done ? ' · erledigt' : ''}</small></button>`;
+  }).join('')}</div>` : '<p class="empty">Nichts gefunden.</p>';
+}
+
+// Backup (optional verschlüsselt)
+function sheetBackup() {
+  const canEncrypt = cryptoAvailable();
+  openSheet(() => ({
+    title: 'Backup speichern',
+    body: `<form id="f-backup" data-form="backup">
+      <p>Sichert alle Aufgaben, Termine, Einstellungen und deinen Arbeitsstand in eine Datei.</p>
+      ${canEncrypt ? `<label class="field">Passwort (optional)<input type="password" name="pw" autocomplete="new-password" minlength="8" placeholder="leer lassen = unverschlüsselt"></label>
+      <label class="field">Passwort wiederholen<input type="password" name="pw2" autocomplete="new-password"></label>
+      <p class="hint">${ic('lock')}Mit Passwort wird die Datei verschlüsselt (AES-256). Ohne das Passwort lässt sie sich nicht wiederherstellen – es wird nirgends gespeichert.</p>` : `<p class="hint">${ic('info')}Verschlüsselung ist nur über HTTPS verfügbar.</p>`}
+    </form>`,
+    footer: `<button class="btn ghost" data-act="sheet-close">Abbrechen</button><button class="btn primary grow" type="submit" form="f-backup">${ic('save')}Backup speichern</button>`,
+  }));
+}
+function sheetDecrypt() {
+  openSheet(() => ({
+    title: 'Verschlüsseltes Backup',
+    body: `<form id="f-decrypt" data-form="decrypt"><p>Dieses Backup ist mit einem Passwort geschützt.</p>
+      <label class="field">Passwort<input type="password" name="pw" required autocomplete="current-password"></label><div id="decrypt-msg"></div></form>`,
+    footer: `<button class="btn ghost" data-act="sheet-close">Abbrechen</button><button class="btn primary grow" type="submit" form="f-decrypt">${ic('lock')}Entschlüsseln</button>`,
+  }));
+  setTimeout(() => { const i = $('#f-decrypt input'); if (i) i.focus(); }, 250);
+}
+
+// Kalender-Export mit Auswahl
+function sheetICS(preset) {
+  if (preset === 'fristen') ui.icsOptions = { events: false, deadlines: true, blocks: false, presence: false, alarms: true };
+  const o = ui.icsOptions;
+  const ck = (k, label) => `<label class="ck"><input type="checkbox" name="${k}" ${o[k] ? 'checked' : ''}> ${label}</label>`;
+  openSheet(() => ({
+    title: 'Kalender exportieren',
+    body: `<form id="f-ics" data-form="ics"><div class="checks">
+      ${ck('events', 'Termine und Serien')}${ck('deadlines', 'Fristen')}${ck('blocks', 'Eingeplante Lernblöcke')}${on('presence') ? ck('presence', 'Anwesenheit') : ''}
+      ${on('reminders') ? ck('alarms', `Erinnerungen als Kalender-Alarme (${h(fmtRemindDays(state.settings.remindDays))}, ${h(state.settings.remindTime)} Uhr)`) : ''}</div>
+      <p class="hint">${ic('info')}Die Datei auf dem Handy öffnen und in den Kalender übernehmen. Dann erinnert der Kalender auch bei geschlossener App. Einmaliger Export: Nach größeren Änderungen erneut exportieren und den alten Kalender vorher löschen, damit nichts doppelt erscheint (am besten einen eigenen Kalender „StudiPlaner“ dafür verwenden).</p></form>`,
+    footer: `<button class="btn ghost" data-act="sheet-close">Abbrechen</button><button class="btn primary grow" type="submit" form="f-ics">${ic('cal')}Exportieren</button>`,
+  }));
+}
+
+// ---------- Lern-Timer ----------
+const TIMER_KEY = 'studiplaner.timer.v1';
+function getTimer() {
+  try {
+    const t = JSON.parse(localStorage.getItem(TIMER_KEY) || 'null');
+    if (!t || !isId(t.taskId) || !isId(t.blockId) || !Number.isFinite(t.start) || !Number.isFinite(t.minutes)) return null;
+    return t;
+  } catch { return null; }
+}
+function setTimer(t) {
+  try { if (t) localStorage.setItem(TIMER_KEY, JSON.stringify(t)); else localStorage.removeItem(TIMER_KEY); } catch { /* egal */ }
+  tickTimer(true);
+}
+function timerBanner() {
+  const t = on('focus') ? getTimer() : null;
+  if (!t) return '';
+  const task = M.findItem(state, t.taskId);
+  const b = task && task.blocks.find((x) => x.id === t.blockId);
+  if (!b || b.done) { setTimeout(() => setTimer(null)); return ''; }
+  return `<div class="banner timer" id="timer-banner">${ic('timer')}<span><small>Lern-Timer · ${h(task.title)}</small><br><b>${h(b.title || task.title)}</b> <b id="timer-left" class="tl">${timerText(t)}</b></span>
+    <button class="btn small primary" data-act="timer-done" aria-label="Block abhaken und Timer beenden">${ic('check')}</button><button class="btn small ghost icon" data-act="timer-stop" aria-label="Timer stoppen">${ic('x')}</button></div>`;
+}
+function timerText(t) {
+  const left = Math.round((t.start + t.minutes * 60000 - Date.now()) / 1000);
+  if (left <= 0) return 'Zeit um!';
+  const m = Math.floor(left / 60), s = left % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+let timerInterval = null;
+function tickTimer(rerender = false) {
+  const t = on('focus') ? getTimer() : null;
+  if (rerender) render();
+  if (!t) { clearInterval(timerInterval); timerInterval = null; return; }
+  if (!timerInterval) timerInterval = setInterval(() => tickTimer(), 1000);
+  const el = $('#timer-left');
+  if (el) { el.textContent = timerText(t); el.classList.toggle('over', el.textContent === 'Zeit um!'); }
+  if (Date.now() >= t.start + t.minutes * 60000 && !t.notified) {
+    t.notified = true;
+    try { localStorage.setItem(TIMER_KEY, JSON.stringify(t)); } catch { /* egal */ }
+    vibrate();
+    toast('Lern-Timer abgelaufen – Block abhaken?', false);
+    if (state.settings.notify) showReminders([{ key: `timer|${t.blockId}|${t.start}`, kind: 'block', title: 'Lern-Timer abgelaufen', body: 'Block abhaken oder weitermachen.', taskId: t.taskId }], state.settings.hideContent);
+  }
+}
+
 // ---------- Datei-Ein-/Ausgabe ----------
 function pickFile() {
   const inp = $('#file-input');
@@ -686,14 +940,23 @@ function pickFile() {
   inp.click();
 }
 async function handleFileText(text) {
+  if (text.length > LIMITS.fileBytes) { toast('Datei ist zu groß (max. 5 MB).', false); return; }
   let obj;
   try { obj = JSON.parse(text.replace(/^﻿/, '')); } catch { toast('Datei ist kein gültiges JSON.', false); return; }
   const info = inspectFile(obj);
   if (!info.kind || info.errors.length) { openSheet(() => ({ title: 'Import nicht möglich', body: `<ul>${(info.errors.length ? info.errors : ['Unbekanntes Format']).map((e) => `<li>${h(e)}</li>`).join('')}</ul>` })); return; }
-  if (info.kind === 'import') { ui.pendingImport = obj; sheetImportPreview(obj); return; }
+  if (info.kind === 'import') { const file = prepareImport(obj); ui.pendingImport = file; sheetImportPreview(file); return; }
+  if (info.kind === 'encrypted') {
+    if (!cryptoAvailable()) { toast('Entschlüsseln geht nur über HTTPS.', false); return; }
+    ui.pendingEncrypted = obj; sheetDecrypt(); return;
+  }
+  confirmRestore(obj);
+}
+function confirmRestore(obj) {
   ui.pendingImport = obj;
   const n = obj.state.items.length;
-  sheetConfirm('Backup wiederherstellen?', `Backup vom <b>${obj.exported ? fmtDate(obj.exported.slice(0, 10)) : '?'}</b> mit ${n} Einträgen. Der aktuelle Datenstand dieses Browsers wird ersetzt (danach per „Rückgängig“ umkehrbar).`, 'confirm-restore', 'Wiederherstellen');
+  const when = typeof obj.exported === 'string' && isDate(obj.exported.slice(0, 10)) ? fmtDate(obj.exported.slice(0, 10)) : '?';
+  sheetConfirm('Backup wiederherstellen?', `Backup vom <b>${when}</b> mit ${Number(n) || 0} Einträgen. Der aktuelle Datenstand dieses Browsers wird ersetzt (danach per „Rückgängig“ umkehrbar).`, 'confirm-restore', 'Wiederherstellen');
 }
 async function shareOrDownload(name, text, mime) {
   const blob = new Blob([text], { type: mime });
@@ -739,11 +1002,13 @@ const actions = {
     const b = t && t.blocks.find((x) => x.id === d.block);
     if (!b) return;
     const done = !b.done;
+    if (done) vibrate();
     commit(done ? `Block abgehakt: ${b.title || t.title}` : `Block wieder offen: ${b.title || t.title}`, (s) => M.setBlockDone(M.findItem(s, d.id), d.block, done, now()));
   },
   'toggle-task': (d) => {
     const t = M.findItem(state, d.id);
     const done = t.status !== 'erledigt';
+    if (done) vibrate();
     commit(done ? `Erledigt: ${t.title}` : `Wieder offen: ${t.title}`, (s) => {
       const x = M.findItem(s, d.id);
       if (done) { x.prevStatus = x.status; x.status = 'erledigt'; } else { x.status = x.prevStatus && x.prevStatus !== 'erledigt' ? x.prevStatus : 'offen'; }
@@ -795,7 +1060,92 @@ const actions = {
   'cal-mode': (d) => { ui.cal.mode = d.mode; ui.cal.cursor = ui.cal.selected; render(); },
   'tasks-set': (d) => { ui.tasks[d.key] = d.val; if (d.key === 'area') { ui.tasks.module = ''; ui.tasks.category = ''; } render(); },
   'tasks-reset': () => { Object.assign(ui.tasks, { module: '', category: '', status: 'aktiv' }); render(); },
-  'edit-event': (d) => sheetEventForm(d.id),
+  'edit-event': (d) => sheetEventForm(d.id, { returnDate: d.date }),
+  // Status direkt im Kalender ändern
+  'ev-status-series': (d) => commit(`Status: ${M.EVENT_STATUS[d.val]}`, (s) => {
+    const x = M.findItem(s, d.id);
+    x.eventStatus = d.val;
+    x.edited = true;
+    // einzeln gesetzter Status am angezeigten Tag soll die Änderung nicht verdecken
+    const ex = x.recur && x.recur.exceptions && x.recur.exceptions[d.date];
+    if (ex && ex.eventStatus) { delete ex.eventStatus; if (!Object.keys(ex).length) delete x.recur.exceptions[d.date]; }
+  }),
+  'ev-status-day': (d) => commit(`Status am ${fmtShort(d.date)}: ${M.EVENT_STATUS[d.val]}`, (s) => {
+    const x = M.findItem(s, d.id);
+    x.recur.exceptions = x.recur.exceptions || {};
+    const ex = { ...(x.recur.exceptions[d.date] || {}) };
+    if (d.val === x.eventStatus) delete ex.eventStatus; else ex.eventStatus = d.val;
+    if (Object.keys(ex).length) x.recur.exceptions[d.date] = ex; else delete x.recur.exceptions[d.date];
+    x.edited = true;
+  }),
+  'presence-status': (d) => commit(`Status: ${M.EVENT_STATUS[d.val]}`, (s) => { const r = M.findItem(s, d.id); r.eventStatus = d.val; r.edited = true; }),
+  'more-tab': (d) => { ui.moreTab = d.val; render(); window.scrollTo(0, 0); },
+  search: () => sheetSearch(),
+  // Erinnerungen
+  'reminder-dismiss': (d) => commit('Erinnerung ausgeblendet', (s) => { s.meta.reminders.dismissed[d.key] = new Date().toISOString(); }),
+  'reminder-dismiss-all': () => {
+    const keys = dueReminders(state, now()).map((r) => r.key);
+    commit('Erinnerungen ausgeblendet', (s) => { const iso = new Date().toISOString(); for (const k of keys) s.meta.reminders.dismissed[k] = iso; });
+  },
+  'remind-day': (d) => commit('', (s) => {
+    const v = Number(d.val);
+    const set = new Set(s.settings.remindDays || []);
+    if (set.has(v)) set.delete(v); else set.add(v);
+    s.settings.remindDays = [...set].sort((a, b) => b - a);
+  }, { undo: false, toastMsg: 'Erinnerung gespeichert' }),
+  'study-day': (d) => commit('', (s) => {
+    const v = Number(d.val);
+    const set = new Set(s.settings.studyDays && s.settings.studyDays.length ? s.settings.studyDays : [1, 2, 3, 4, 5, 6, 7]);
+    if (set.has(v)) set.delete(v); else set.add(v);
+    if (!set.size) return;
+    s.settings.studyDays = [...set].sort();
+  }, { undo: false, toastMsg: 'Lerntage gespeichert' }),
+  'notify-enable': async () => {
+    const p = await requestNotify();
+    if (p === 'granted') {
+      commit('', (s) => { s.settings.notify = true; }, { undo: false, toastMsg: 'Benachrichtigungen eingeschaltet' });
+      registerBackgroundCheck();
+      checkReminders();
+    } else { render(); toast(p === 'denied' ? 'Benachrichtigungen wurden abgelehnt.' : 'Benachrichtigungen nicht verfügbar.', false); }
+  },
+  'notify-off': () => commit('', (s) => { s.settings.notify = false; }, { undo: false, toastMsg: 'Benachrichtigungen ausgeschaltet' }),
+  'notify-test': async () => { if (!(await testNotification(state.settings.hideContent))) toast('Test fehlgeschlagen – Berechtigung prüfen.', false); },
+  // Lern-Timer
+  'timer-start': (d) => {
+    const t = M.findItem(state, d.id);
+    const b = t && t.blocks.find((x) => x.id === d.block);
+    if (!b) return;
+    closeSheetIfOpen();
+    setTimer({ taskId: t.id, blockId: b.id, start: Date.now(), minutes: b.minutes || state.settings.blockMinutes || 60 });
+    window.scrollTo(0, 0);
+    toast(`Lern-Timer läuft: ${M.blockLabel(b.minutes || 60)}`, false);
+  },
+  'timer-stop': () => { setTimer(null); toast('Lern-Timer gestoppt', false); },
+  'timer-done': () => {
+    const t = getTimer();
+    setTimer(null);
+    if (!t) return;
+    const task = M.findItem(state, t.taskId);
+    const b = task && task.blocks.find((x) => x.id === t.blockId);
+    if (!b || b.done) return;
+    vibrate();
+    commit(`Block abgehakt: ${b.title || task.title}`, (s) => M.setBlockDone(M.findItem(s, t.taskId), t.blockId, true, now()));
+  },
+  'task-copy': (d) => {
+    const t = M.findItem(state, d.id);
+    if (!t || !t.due || !t.due.date) return;
+    const copy = M.newTask({
+      area: t.area, module: t.module, category: t.category, title: nextTitle(t.title), notes: '', priority: t.priority,
+      due: { ...t.due, date: addDays(t.due.date, 7) }, submittable: t.submittable, edited: true,
+      ...(Array.isArray(t.remindDays) ? { remindDays: [...t.remindDays] } : {}),
+      blocks: t.blocks.filter((b) => !b.repeatOf).map((b) => M.newBlock({
+        title: b.title && b.title.startsWith(t.title) ? nextTitle(t.title) + b.title.slice(t.title.length) : (b.title || nextTitle(t.title)),
+        minutes: b.minutes, repeat: b.repeat, notes: b.notes,
+      })),
+    });
+    commit(`Angelegt: ${copy.title}`, (s) => { s.items.push(copy); });
+    sheetTaskForm(copy.id);
+  },
   'delete-event': (d) => {
     const ev = M.findItem(state, d.id);
     closeSheet();
@@ -824,7 +1174,7 @@ const actions = {
     const { state: next, counts } = applyImport(state, file);
     state = next;
     undoStack.push({ label: 'Import', state: before });
-    save(state);
+    persist();
     requestPersistence().then((p) => { ui.persisted = p; });
     ui.pendingImport = null;
     closeSheet();
@@ -837,24 +1187,14 @@ const actions = {
     const before = structuredClone(state);
     state = restoreBackup(obj);
     undoStack.push({ label: 'Wiederherstellung', state: before });
-    save(state);
+    persist();
     ui.pendingImport = null;
     closeSheet();
     render();
     toast(`Backup wiederhergestellt (${state.items.length} Einträge)`, true);
   },
-  backup: async () => {
-    const n = now();
-    state.meta.lastBackup = `${n.date}T${fromMin(n.min)}`;
-    const text = JSON.stringify(makeBackup(state), null, 1);
-    const ok = await shareOrDownload(`studiplaner-backup_${stampName()}.json`, text, 'application/json');
-    if (ok) { save(state); render(); toast('Backup erstellt. Datei an einem sicheren Ort ablegen (z. B. Dateien/iCloud/Drive).', false); }
-  },
-  ics: async () => {
-    const { text, count } = buildICS(state);
-    const ok = await shareOrDownload(`studiplaner_${stampName()}.ics`, text, 'text/calendar');
-    if (ok) toast(`${count} Kalendereinträge exportiert.`, false);
-  },
+  backup: () => sheetBackup(),
+  ics: (d) => sheetICS(d.preset),
   theme: (d) => commit('', (s) => { s.settings.theme = d.val; }, { undo: false }),
   'reset-all': () => sheetConfirm('Alle Daten löschen?', 'Löscht alle Aufgaben, Termine und Einstellungen <b>in diesem Browser</b>. Erstelle vorher ein Backup. Direkt danach per „Rückgängig“ umkehrbar.', 'confirm-reset', 'Alles löschen', true),
   'confirm-reset': () => { closeSheet(); commit('Alle Daten gelöscht', (s) => { const d = defaultState(); s.items = d.items; s.deletedIds = []; s.meta = d.meta; }); },
@@ -876,12 +1216,23 @@ const forms = {
       priority: Number(fd.get('priority')) || 2, notBefore: isDate(fd.get('notBefore')) ? fd.get('notBefore') : null,
       submittable: fd.get('submittable') === 'on', notes: String(fd.get('notes') || ''),
     };
+    const mode = fd.get('remindMode');
+    if (mode === 'off') data.remindDays = [];
+    else if (mode === 'custom') {
+      const list = [...new Set(String(fd.get('remindDays') || '').split(/[^\d]+/).filter(Boolean).map(Number).filter((n) => n >= 0 && n <= 60))].sort((a, b) => b - a).slice(0, 10);
+      data.remindDays = list.length ? list : [];
+    } else if (mode === 'default') data.remindDays = undefined;
     if (id) {
-      commit('Aufgabe gespeichert', (s) => { Object.assign(M.findItem(s, id), data, { edited: true }); });
+      commit('Aufgabe gespeichert', (s) => {
+        const x = M.findItem(s, id);
+        Object.assign(x, data, { edited: true });
+        if (x.remindDays === undefined) delete x.remindDays;
+      });
       sheetTask(id);
     } else {
       const n = Math.max(0, Math.min(20, Number(fd.get('nBlocks')) || 0));
       const min = Number(fd.get('blockMin')) || state.settings.blockMinutes;
+      if (data.remindDays === undefined) delete data.remindDays;
       const t = M.newTask({ ...data, edited: true, blocks: Array.from({ length: n }, (_, i) => M.newBlock({ title: n === 1 ? title : `${title} – Block ${i + 1}`, minutes: min })) });
       commit(`Angelegt: ${title}`, (s) => { s.items.push(t); });
       sheetTask(t.id);
@@ -928,12 +1279,24 @@ const forms = {
       eventStatus: fd.get('eventStatus'), location: String(fd.get('location') || '').trim(), notes: String(fd.get('notes') || ''), blocksDay: fd.get('blocksDay') === 'on',
     };
     if (id) {
+      const statusAll = fd.get('statusAll') === 'on';
       commit('Termin gespeichert', (s) => {
         const x = M.findItem(s, id);
+        const statusChanged = x.eventStatus !== data.eventStatus;
         const keepEx = x.recur && recur ? x.recur.exceptions : {};
         Object.assign(x, data, { recur: recur ? { ...recur, exceptions: keepEx || {} } : null, edited: true });
+        if (statusChanged && statusAll && x.recur) {
+          for (const [k, ex] of Object.entries(x.recur.exceptions)) {
+            if (!ex.eventStatus) continue;
+            delete ex.eventStatus;
+            if (!Object.keys(ex).length) delete x.recur.exceptions[k];
+          }
+        }
       });
-      sheetEvent(id, date);
+      // zurück zu dem Tag, von dem aus bearbeitet wurde (falls der Termin dort noch stattfindet)
+      const back = f.dataset.return;
+      const ev = M.findItem(state, id);
+      sheetEvent(id, isDate(back) && M.occurrenceOn(ev, back) ? back : date);
     } else {
       const ev = M.newEvent({ ...data, recur, edited: true });
       commit(`Termin angelegt: ${data.title}`, (s) => { s.items.push(ev); });
@@ -944,9 +1307,11 @@ const forms = {
   exception: (f, fd) => {
     const { id, date } = f.dataset;
     const ev = M.findItem(state, id);
-    const ex = {};
+    // Bestehende Ausnahme als Grundlage: Felder, die das Formular nicht zeigt (z. B. Modul, Ort), bleiben erhalten.
+    const ex = { ...((ev.recur.exceptions || {})[date] || {}) };
+    for (const k of ['title', 'start', 'end', 'eventStatus', 'cancelled', 'note']) delete ex[k];
     const title = String(fd.get('title') || '').trim();
-    if (title) ex.title = title;
+    if (title && title !== ev.title) ex.title = title;
     if (isTime(fd.get('start')) && fd.get('start') !== ev.start) ex.start = fd.get('start');
     if (isTime(fd.get('end')) && fd.get('end') !== ev.end) ex.end = fd.get('end');
     if (fd.get('eventStatus') !== ev.eventStatus) ex.eventStatus = fd.get('eventStatus');
@@ -957,6 +1322,7 @@ const forms = {
       const x = M.findItem(s, id);
       x.recur.exceptions = x.recur.exceptions || {};
       if (Object.keys(ex).length) x.recur.exceptions[date] = ex; else delete x.recur.exceptions[date];
+      x.edited = true;
     });
     sheetEvent(id, date);
   },
@@ -967,10 +1333,56 @@ const forms = {
       s.settings.pause = Math.max(0, Number(fd.get('pause')) || 0);
       const r = M.findItem(s, id);
       if (isDate(fd.get('until')) && fd.get('until') !== r.until) { r.until = fd.get('until'); r.edited = true; }
-      if (fd.get('eventStatus') !== r.eventStatus) { r.eventStatus = fd.get('eventStatus'); r.edited = true; }
     });
   },
   paste: (f, fd) => { handleFileText(String(fd.get('text') || '')); },
+  search: () => { const first = $('#search-results [data-act]'); if (first) first.click(); },
+  backup: async (f, fd) => {
+    const pw = String(fd.get('pw') || ''), pw2 = String(fd.get('pw2') || '');
+    if (pw && pw.length < 8) return toast('Passwort: mindestens 8 Zeichen.', false);
+    if (pw !== pw2) return toast('Die Passwörter stimmen nicht überein.', false);
+    const n = now();
+    const stampNow = `${n.date}T${fromMin(n.min)}`;
+    const snapshot = structuredClone(state);
+    snapshot.meta.lastBackup = stampNow;
+    let payload = makeBackup(snapshot);
+    if (pw) {
+      try { payload = await encryptJSON(payload, pw); } catch { return toast('Verschlüsselung fehlgeschlagen.', false); }
+    }
+    const name = `studiplaner-backup_${stampName()}${pw ? '_verschluesselt' : ''}.json`;
+    const ok = await shareOrDownload(name, JSON.stringify(payload, null, pw ? 0 : 1), 'application/json');
+    if (ok) {
+      state.meta.lastBackup = stampNow;
+      persist();
+      closeSheet();
+      render();
+      toast(pw ? 'Verschlüsseltes Backup erstellt. Passwort gut merken!' : 'Backup erstellt. Datei an einem sicheren Ort ablegen (z. B. Dateien/iCloud/Drive).', false);
+    }
+  },
+  decrypt: async (f, fd) => {
+    const file = ui.pendingEncrypted;
+    if (!file) return closeSheet();
+    const msg = $('#decrypt-msg');
+    if (msg) msg.innerHTML = `<p class="hint">${ic('lock')}Entschlüssele …</p>`;
+    let obj;
+    try { obj = await decryptJSON(file, String(fd.get('pw') || '')); } catch {
+      if (msg) msg.innerHTML = `<p class="hint warn">${ic('warn')}Falsches Passwort oder beschädigte Datei.</p>`;
+      return;
+    }
+    ui.pendingEncrypted = null;
+    const info = inspectFile(obj);
+    if (info.kind !== 'backup' || info.errors.length) { closeSheet(); return toast('Die entschlüsselte Datei ist kein gültiges Backup.', false); }
+    confirmRestore(obj);
+  },
+  ics: async (f, fd) => {
+    const o = {};
+    for (const k of Object.keys(ICS_DEFAULTS)) o[k] = fd.get(k) === 'on';
+    ui.icsOptions = o;
+    const { text, count } = buildICS(state, Date.now(), o);
+    if (!count) return toast('Nichts ausgewählt.', false);
+    const ok = await shareOrDownload(`studiplaner_${stampName()}.ics`, text, 'text/calendar');
+    if (ok) { closeSheet(); toast(`${count} Kalendereinträge exportiert.`, false); }
+  },
 };
 
 // ---------- Ereignisse ----------
@@ -984,23 +1396,44 @@ document.addEventListener('submit', (e) => {
   const f = e.target.closest('form[data-form]');
   if (!f) return;
   e.preventDefault();
+  if (ui.sheet) ui.sheet.dirty = false;
   forms[f.dataset.form](f, new FormData(f));
 });
 document.addEventListener('input', (e) => {
+  if (ui.sheet && e.target.closest('#sheet form')) ui.sheet.dirty = true;
+  if (e.target.closest('form[data-live="search"]')) { updateSearch(); return; }
   const f = e.target.closest('form[data-live="schedule"]');
   if (f) { updateScheduleCheck(); const b = $('#btn-sched'); if (b) { delete b.dataset.confirmed; b.classList.remove('warn'); } }
 });
+const NUMERIC_SETTINGS = ['weg', 'pause', 'buffer', 'blockMinutes', 'remindHours', 'remindBlocks', 'minWindow'];
+const SETTING_LIMITS = { weg: [0, 240], pause: [0, 240], buffer: [0, 120], blockMinutes: [10, 240], remindHours: [0, 48], remindBlocks: [0, 120], minWindow: [15, 480] };
 document.addEventListener('change', (e) => {
   const el = e.target;
+  if (ui.sheet && el.closest && el.closest('#sheet form')) ui.sheet.dirty = true;
   const kind = el.dataset && el.dataset.change;
   if (!kind) return;
   if (kind === 'tasks-set') actions['tasks-set']({ key: el.dataset.key, val: el.value });
   if (kind === 'setting') {
     const k = el.dataset.key;
-    const v = el.type === 'number' ? Math.max(0, Number(el.value) || 0) : el.value;
-    if (el.type === 'time' && !isTime(v)) return;
+    let v = el.value;
+    if (NUMERIC_SETTINGS.includes(k)) { const [lo, hi] = SETTING_LIMITS[k]; v = Math.min(hi, Math.max(lo, Math.round(Number(v) || 0))); }
+    else if (k === 'dailyTime') v = isTime(v) ? v : null;
+    else if (!isTime(v)) return; // übrige Einstellungen sind Uhrzeiten
     commit('', (s) => { s.settings[k] = v; }, { undo: false });
     toast('Einstellung gespeichert', false);
+  }
+  if (kind === 'setting-bool') {
+    const k = el.dataset.key;
+    if (!['hideContent'].includes(k)) return;
+    commit('', (s) => { s.settings[k] = el.checked; }, { undo: false });
+    toast('Einstellung gespeichert', false);
+  }
+  if (kind === 'feature') {
+    const k = el.dataset.key;
+    if (!M.FEATURES.some((f) => f.key === k)) return;
+    commit('', (s) => { s.settings.features = { ...(s.settings.features || {}), [k]: el.checked }; }, { undo: false });
+    toast(`${M.FEATURES.find((f) => f.key === k).label}: ${el.checked ? 'an' : 'aus'}`, false);
+    if (k === 'focus') tickTimer();
   }
   if (kind === 'area-cats' || kind === 'area-cats-ev') {
     const cats = kind === 'area-cats' ? M.CATEGORIES[el.value] : [...new Set([...M.EVENT_EXTRA_CATEGORIES, ...M.CATEGORIES[el.value]])];
@@ -1010,14 +1443,61 @@ document.addEventListener('change', (e) => {
 $('#file-input').addEventListener('change', async (e) => {
   const file = e.target.files && e.target.files[0];
   if (!file) return;
+  if (file.size > LIMITS.fileBytes) { toast('Datei ist zu groß (max. 5 MB).', false); return; }
   const text = await file.text();
   await handleFileText(text);
 });
 $('#sheet-backdrop').addEventListener('click', () => closeSheet());
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && ui.sheet) closeSheet(); });
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') render(); });
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && ui.sheet) closeSheet();
+  if ((e.key === 'k' || e.key === 'K') && (e.ctrlKey || e.metaKey) && on('search')) { e.preventDefault(); sheetSearch(); }
+});
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { render(); checkReminders(); tickTimer(); } });
 matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', () => applyTheme());
 onExternalChange((s) => { state = s; render(); });
+
+// ---------- Erinnerungen ----------
+let syncTimer = null;
+function scheduleReminderSync() {
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => {
+    const list = on('reminders') ? upcomingReminders(state, now(), 150).map((r) => ({ ...r, ms: keyToUTC(r.at) })) : [];
+    syncSchedule(state.settings.notify ? list : [], state.settings.hideContent);
+  }, 800);
+}
+let checking = false;
+async function checkReminders() {
+  if (checking || !on('reminders')) return;
+  checking = true;
+  try {
+    const n = now();
+    const due = dueReminders(state, n);
+    state.meta.reminders = state.meta.reminders || { seen: {}, dismissed: {} };
+    const seen = state.meta.reminders.seen;
+    const fresh = due.filter((r) => !seen[r.key]);
+    if (!fresh.length) return;
+    const iso = new Date().toISOString();
+    for (const r of fresh) seen[r.key] = iso;
+    pruneReminderMeta(state.meta, n);
+    save(state);
+    if (state.settings.notify) await showReminders(fresh.slice(0, 5), state.settings.hideContent);
+    if (ui.tab === 'heute' && !(ui.sheet && ui.sheet.dirty)) render();
+  } finally { checking = false; }
+}
+setInterval(checkReminders, 30000);
+// Klick auf eine Benachrichtigung (App war offen) oder Start über ?aufgabe=…
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', (e) => {
+    if (e.data && e.data.type === 'open-task' && isId(e.data.id) && M.findItem(state, e.data.id)) { ui.tab = 'heute'; render(); sheetTask(e.data.id); }
+  });
+}
+function openFromUrl() {
+  const p = new URLSearchParams(location.search);
+  const id = p.get('aufgabe');
+  if (!p.has('aufgabe')) return;
+  history.replaceState(null, '', location.pathname);
+  if (isId(id) && M.findItem(state, id)) sheetTask(id);
+}
 
 // ---------- Offline / Updates ----------
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
@@ -1035,6 +1515,11 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
 if (navigator.storage && navigator.storage.persisted) navigator.storage.persisted().then((p) => { ui.persisted = p || null; });
 
 // Für automatisierte Tests im Browser.
-window.__studiplaner = { get state() { return state; }, ui, render, version: APP_VERSION };
+window.__studiplaner = { get state() { return state; }, ui, render, version: APP_VERSION, checkReminders };
 
 render();
+openFromUrl();
+checkReminders();
+scheduleReminderSync();
+tickTimer();
+if (state.settings.notify && notifySupport() === 'granted') registerBackgroundCheck();

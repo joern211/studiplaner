@@ -1,5 +1,5 @@
 // Priorisierung, freie Zeitfenster und begründete Blockempfehlung.
-import { addDays, diffDays, toMin, fromMin, roundUp, fmtShort, relDays } from './dates.js';
+import { addDays, diffDays, toMin, fromMin, roundUp, fmtShort, relDays, weekday } from './dates.js';
 import { DEFAULT_SETTINGS, dayEntries, tasks, isTaskActive, blockLabel, PRIORITY } from './model.js';
 
 /** Dringlichkeitswert einer Aufgabe: Frist, nötige Vorarbeit (offene Blöcke) und manuelle Priorität. */
@@ -63,9 +63,11 @@ export function freeGaps(state, date, settings, fromMinute = 0) {
 
 /** Nächste freie Lücke für einen Block der Länge minutes ab jetzt. */
 export function findSlot(state, now, minutes, settings, maxDays = 10, notBefore = null) {
+  const days = settings && Array.isArray(settings.studyDays) && settings.studyDays.length ? settings.studyDays : null;
   for (let i = 0; i < maxDays; i++) {
     const date = addDays(now.date, i);
     if (notBefore && date < notBefore) continue;
+    if (days && !days.includes(weekday(date))) continue;
     const gaps = freeGaps(state, date, settings, i === 0 ? now.min + 5 : 0);
     const g = gaps.find((x) => x.end - x.start >= minutes);
     if (g) return { date, start: fromMin(g.start), end: fromMin(g.start + minutes), gapEnd: fromMin(g.end) };

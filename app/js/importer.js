@@ -2,22 +2,45 @@
 // Wiederholter Import erkennt Einträge über ihre stabile id: keine Duplikate,
 // eigene Änderungen und Erledigt-/Eingereicht-Status bleiben erhalten.
 import { DEFAULT_SETTINGS } from './model.js';
+import { sanitizeItems, sanitizeSettings, sanitizeMeta, sanitizeIds } from './sanitize.js';
 
 export const SCHEMA = 1;
 
 export function defaultState() {
-  return { schema: SCHEMA, items: [], deletedIds: [], settings: { ...DEFAULT_SETTINGS }, meta: { created: new Date().toISOString(), lastBackup: null, imports: [] } };
+  return {
+    schema: SCHEMA, items: [], deletedIds: [],
+    settings: structuredClone(DEFAULT_SETTINGS),
+    meta: { created: new Date().toISOString(), lastBackup: null, imports: [], reminders: { seen: {}, dismissed: {} } },
+  };
 }
 
+/** Bringt jeden gespeicherten oder wiederhergestellten Stand in eine sichere, gültige Form. */
 export function normalizeState(s) {
   const d = defaultState();
-  if (!s || typeof s !== 'object') return d;
+  if (!s || typeof s !== 'object' || Array.isArray(s)) return d;
   return {
     schema: SCHEMA,
-    items: Array.isArray(s.items) ? s.items : [],
-    deletedIds: Array.isArray(s.deletedIds) ? s.deletedIds : [],
-    settings: { ...d.settings, ...(s.settings || {}) },
-    meta: { ...d.meta, ...(s.meta || {}) },
+    items: sanitizeItems(s.items),
+    deletedIds: sanitizeIds(s.deletedIds),
+    settings: sanitizeSettings(s.settings, d.settings),
+    meta: sanitizeMeta(s.meta, d.meta),
+  };
+}
+
+/** Importdatei bereinigen: nur gültige Einträge, Texte gekürzt. Ungültige landen unter „Nicht übernommen“. */
+export function prepareImport(obj) {
+  const raw = Array.isArray(obj.items) ? obj.items : [];
+  const items = sanitizeItems(raw);
+  const kept = new Set(items.map((i) => i.id));
+  const text = (v, n = 300) => (typeof v === 'string' ? v.slice(0, n) : '');
+  const skipped = (Array.isArray(obj.skipped) ? obj.skipped : []).slice(0, 200)
+    .map((x) => ({ title: text(x && x.title), reason: text(x && x.reason) }));
+  raw.forEach((it, i) => {
+    if (!it || !kept.has(it.id)) skipped.push({ title: text(it && it.title) || `Eintrag ${i + 1}`, reason: 'ungültiger oder doppelter Eintrag' });
+  });
+  return {
+    format: 'studiplaner-import', source: text(obj.source, 120), title: text(obj.title, 200), created: text(obj.created, 30),
+    items, skipped, notes: (Array.isArray(obj.notes) ? obj.notes : []).slice(0, 100).map((n) => text(n, 1000)).filter(Boolean),
   };
 }
 
@@ -36,7 +59,11 @@ function stableStringify(v) {
 /** Erkennt Dateityp und prüft die Struktur. */
 export function inspectFile(obj) {
   const errors = [];
-  if (!obj || typeof obj !== 'object') return { kind: null, errors: ['Keine gültige JSON-Datei.'] };
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return { kind: null, errors: ['Keine gültige JSON-Datei.'] };
+  if (obj.format === 'studiplaner-backup-enc') {
+    if (typeof obj.data !== 'string' || typeof obj.salt !== 'string' || typeof obj.iv !== 'string') errors.push('Verschlüsseltes Backup ist unvollständig.');
+    return { kind: 'encrypted', errors };
+  }
   if (obj.format === 'studiplaner-backup') {
     if (!obj.state || !Array.isArray(obj.state.items)) errors.push('Backup enthält keine Einträge.');
     return { kind: 'backup', errors };
@@ -44,12 +71,15 @@ export function inspectFile(obj) {
   if (obj.format === 'studiplaner-import') {
     if (!Array.isArray(obj.items)) errors.push('Importdatei enthält keine Einträge.');
     if (!obj.source) errors.push('Importdatei ohne Quellenkennung (source).');
-    (obj.items || []).forEach((it, i) => {
+    const items = Array.isArray(obj.items) ? obj.items : [];
+    items.forEach((it, i) => {
+      if (!it || typeof it !== 'object') { errors.push(`Eintrag ${i + 1}: kein Objekt.`); return; }
       if (!it.id) errors.push(`Eintrag ${i + 1}: id fehlt.`);
-      if (!['task', 'event', 'presence'].includes(it.type)) errors.push(`Eintrag ${it.id || i + 1}: unbekannter Typ.`);
+      if (!['task', 'event', 'presence'].includes(it.type)) errors.push(`Eintrag ${String(it.id || i + 1).slice(0, 60)}: unbekannter Typ.`);
     });
     const ids = new Set();
-    for (const it of obj.items || []) { if (ids.has(it.id)) errors.push(`Doppelte id ${it.id}.`); ids.add(it.id); }
+    for (const it of items) { if (it && ids.has(it.id)) errors.push(`Doppelte id ${String(it.id).slice(0, 60)}.`); if (it) ids.add(it.id); }
+    if (errors.length > 20) errors.splice(20, errors.length, `… und ${errors.length - 20} weitere Fehler.`);
     return { kind: 'import', errors };
   }
   return { kind: null, errors: ['Unbekanntes Dateiformat – erwartet wird eine StudiPlaner-Import- oder Backup-Datei.'] };
@@ -106,6 +136,7 @@ export function mergeItem(cur, src, origin) {
     out.status = cur.status;
     out.submitted = cur.submitted;
     out.priority = cur.priority ?? src.priority;
+    if (cur.remindDays !== undefined) out.remindDays = cur.remindDays;
     const localBlocks = new Map((cur.blocks || []).map((b) => [b.id, b]));
     out.blocks = (src.blocks || []).map((b) => {
       const l = localBlocks.get(b.id);
