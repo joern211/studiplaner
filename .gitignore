@@ -1,0 +1,22 @@
+# Persönliche Daten und Anlagen – niemals veröffentlichen
+privat/
+Planung/
+Kernphysik/
+Lasertechnik/
+SRDS/
+00_Prompt_fuer_Claude.md
+*.xlsx
+*.pdf
+*.slx
+*.m
+*.webp
+studiplaner-backup_*.json
+studiplaner-startdaten*.json
+*.ics
+
+node_modules/
+.DS_Store
+Thumbs.db
+
+# Upload-Paket für den Codespace
+StudiPlaner-Repo.zip
